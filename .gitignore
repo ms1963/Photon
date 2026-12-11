@@ -1,0 +1,27 @@
+target/
+!.mvn/wrapper/maven-wrapper.jar
+*.log
+.DS_Store
+.idea/workspace.xml
+.idea/shelf/
+*.iws
+*.iml
+.photon-runtime/
+
+# Environment / secrets
+.env
+.env.local
+
+# Java / Maven
+*.class
+*.jar
+!.mvn/wrapper/maven-wrapper.jar
+hs_err_pid*
+dependency-reduced-pom.xml
+
+# IDEs
+.vscode/
+.classpath
+.project
+.settings/
+out/

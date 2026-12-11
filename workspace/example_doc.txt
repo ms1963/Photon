@@ -1,0 +1,4 @@
+Photon Agent Workspace
+======================
+This file exists inside the sandboxed workspace.
+Tools like read_file, write_file, and code-reviewer can inspect or manipulate it safely.

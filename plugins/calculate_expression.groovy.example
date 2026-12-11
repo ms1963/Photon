@@ -1,0 +1,16 @@
+import io.photon.tools.ToolRegistry.AgentTool
+import io.photon.tools.ToolRegistry.ToolExecutionResult
+
+new AgentTool() {
+    String name() { return "calculate_expression" }
+    String description() { return "Evaluates mathematical expressions safely using Groovy." }
+    boolean requiresPermission() { return false }
+    Map<String, Object> parameterSchema() {
+        return [type: "object", properties: [expr: [type: "string"]], required: ["expr"]]
+    }
+    ToolExecutionResult execute(Map<String, Object> args) {
+        def expr = args.get("expr").toString()
+        def result = Eval.me(expr)
+        return new ToolExecutionResult("Evaluated " + expr + " = " + result, false, false)
+    }
+}

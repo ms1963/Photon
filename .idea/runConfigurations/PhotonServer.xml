@@ -1,0 +1,10 @@
+<component name="ProjectRunConfigurationManager">
+  <configuration default="false" name="PhotonServer" type="Application" factoryName="Application">
+    <option name="MAIN_CLASS_NAME" value="io.photon.PhotonServer" />
+    <module name="photon-agent" />
+    <option name="VM_PARAMETERS" value="--enable-preview" />
+    <method v="2">
+      <option name="Make" enabled="true" />
+    </method>
+  </configuration>
+</component>

@@ -1,0 +1,331 @@
+package io.photon.schedule;
+
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import io.photon.engine.ReActAgentEngine;
+import it.sauronsoftware.cron4j.Scheduler;
+
+import java.io.IOException;
+import java.nio.file.*;
+import java.time.*;
+import java.time.format.DateTimeFormatter;
+import java.time.temporal.ChronoUnit;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * Manages one-off and periodic agent task scheduling.
+ * Supports user-defined specific datetimes as well as flexible natural language
+ * and cron recurring schedules (e.g. "from 13.00 every 4 hours").
+ */
+public class DelegatedTaskScheduler {
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record ScheduledTask(
+            @JsonProperty("id") String id,
+            @JsonProperty("prompt") String prompt,
+            @JsonProperty("scheduleExpr") String scheduleExpr,
+            @JsonProperty("isOneOff") boolean isOneOff,
+            @JsonProperty("runAt") Instant runAt,
+            @JsonProperty("executed") boolean executed,
+            @JsonProperty("description") String description
+    ) {
+        public ScheduledTask(String id, String prompt, String scheduleExpr, boolean isOneOff, Instant runAt, boolean executed) {
+            this(id, prompt, scheduleExpr, isOneOff, runAt, executed, null);
+        }
+
+        public ScheduledTask withExecuted(boolean done) {
+            return new ScheduledTask(id, prompt, scheduleExpr, isOneOff, runAt, done, description);
+        }
+    }
+
+    private final Scheduler cronScheduler = new Scheduler();
+    private final ScheduledExecutorService oneOffExecutor = Executors.newScheduledThreadPool(2);
+    private final ReActAgentEngine agentEngine;
+    private final Path storageFile;
+    private final ObjectMapper mapper;
+    private final Map<String, ScheduledTask> tasks = new ConcurrentHashMap<>();
+    private final Map<String, String> cronJobIds = new ConcurrentHashMap<>();
+    private final Map<String, ScheduledFuture<?>> oneOffFutures = new ConcurrentHashMap<>();
+
+    public DelegatedTaskScheduler(ReActAgentEngine agentEngine, Path storageFile) {
+        this.agentEngine = agentEngine;
+        this.storageFile = storageFile;
+        this.mapper = new ObjectMapper().registerModule(new JavaTimeModule());
+        this.cronScheduler.start();
+        loadAndRecover();
+    }
+
+    public DelegatedTaskScheduler(ReActAgentEngine agentEngine) {
+        this(agentEngine, null);
+    }
+
+    public synchronized String scheduleOneOff(String prompt, Instant runAt, String description) {
+        String id = "task-" + UUID.randomUUID().toString().substring(0, 6);
+        ScheduledTask task = new ScheduledTask(id, prompt, null, true, runAt, false, description);
+        tasks.put(id, task);
+        persist();
+
+        scheduleOneOffExecution(task);
+        return id;
+    }
+
+    public synchronized String scheduleOneOff(String prompt, Instant runAt) {
+        return scheduleOneOff(prompt, runAt, null);
+    }
+
+    public synchronized String schedulePeriodic(String prompt, String cronExpression, String description) {
+        String id = "cron-" + UUID.randomUUID().toString().substring(0, 6);
+        ScheduledTask task = new ScheduledTask(id, prompt, cronExpression, false, null, false, description);
+        tasks.put(id, task);
+        persist();
+
+        schedulePeriodicExecution(task);
+        return id;
+    }
+
+    public synchronized String schedulePeriodic(String prompt, String cronExpression) {
+        return schedulePeriodic(prompt, cronExpression, null);
+    }
+
+    public synchronized boolean cancelTask(String id) {
+        ScheduledTask task = tasks.remove(id);
+        if (task != null) {
+            String cronId = cronJobIds.remove(id);
+            if (cronId != null) {
+                try {
+                    cronScheduler.deschedule(cronId);
+                } catch (Exception ignored) {}
+            }
+            ScheduledFuture<?> future = oneOffFutures.remove(id);
+            if (future != null) {
+                future.cancel(true);
+            }
+            persist();
+            return true;
+        }
+        return false;
+    }
+
+    public Collection<ScheduledTask> listTasks() {
+        return List.copyOf(tasks.values());
+    }
+
+    public Optional<ScheduledTask> getTask(String id) {
+        return Optional.ofNullable(tasks.get(id));
+    }
+
+    public void shutdown() {
+        try {
+            cronScheduler.stop();
+        } catch (Exception ignored) {}
+        oneOffExecutor.shutdownNow();
+    }
+
+    private void scheduleOneOffExecution(ScheduledTask task) {
+        long delayMillis = Math.max(0, task.runAt().toEpochMilli() - Instant.now().toEpochMilli());
+        ScheduledFuture<?> future = oneOffExecutor.schedule(() -> {
+            try {
+                System.out.println("Executing Delegated One-Off Task [" + task.id() + "]: " + task.prompt());
+                agentEngine.run("schedule-" + task.id(), task.prompt(), step -> {});
+            } catch (Exception e) {
+                System.err.println("Scheduled task execution failed: " + e.getMessage());
+            } finally {
+                oneOffFutures.remove(task.id());
+                tasks.put(task.id(), task.withExecuted(true));
+                persist();
+            }
+        }, delayMillis, TimeUnit.MILLISECONDS);
+
+        oneOffFutures.put(task.id(), future);
+    }
+
+    private void schedulePeriodicExecution(ScheduledTask task) {
+        try {
+            String cronId = cronScheduler.schedule(task.scheduleExpr(), () -> {
+                try {
+                    System.out.println("Executing Recurring Periodic Task [" + task.id() + "]: " + task.prompt());
+                    agentEngine.run("schedule-" + task.id(), task.prompt(), step -> {});
+                } catch (Exception e) {
+                    System.err.println("Periodic task execution failed: " + e.getMessage());
+                }
+            });
+            cronJobIds.put(task.id(), cronId);
+        } catch (Exception e) {
+            System.err.println("Failed to schedule cron task [" + task.id() + "]: " + e.getMessage());
+        }
+    }
+
+    private synchronized void persist() {
+        if (storageFile == null) return;
+        try {
+            if (storageFile.getParent() != null) {
+                Files.createDirectories(storageFile.getParent());
+            }
+            Files.writeString(storageFile, mapper.writeValueAsString(new ArrayList<>(tasks.values())));
+        } catch (IOException e) {
+            System.err.println("Failed to persist scheduled tasks: " + e.getMessage());
+        }
+    }
+
+    private synchronized void loadAndRecover() {
+        if (storageFile == null || !Files.exists(storageFile)) return;
+        try {
+            String content = Files.readString(storageFile);
+            if (content.isBlank()) return;
+            List<ScheduledTask> loaded = mapper.readValue(content, new TypeReference<>() {});
+            for (ScheduledTask task : loaded) {
+                tasks.put(task.id(), task);
+                if (task.isOneOff()) {
+                    if (!task.executed()) {
+                        scheduleOneOffExecution(task);
+                    }
+                } else if (task.scheduleExpr() != null) {
+                    schedulePeriodicExecution(task);
+                }
+            }
+            System.out.println("Recovered " + tasks.size() + " scheduled tasks from persistent storage.");
+        } catch (Exception e) {
+            System.err.println("Failed to recover scheduled tasks: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Parses natural language recurrence expressions or standard 5-part cron syntax.
+     * Examples:
+     * - "from 13.00 every 4 hours" -> "0 1,5,9,13,17,21 * * *"
+     * - "every 4 hours from 13:00" -> "0 1,5,9,13,17,21 * * *"
+     * - "every 4 hours" -> "0 * / 4 * * *"
+     * - "every 30 minutes" -> "* / 30 * * * *"
+     * - "daily at 09:30" -> "30 9 * * *"
+     */
+    public static String parseCronOrRecurrence(String input) {
+        if (input == null || input.isBlank()) {
+            throw new IllegalArgumentException("Recurrence expression cannot be empty.");
+        }
+        String s = input.trim();
+
+        // Pattern: from 13.00 every 4 hours OR every 4 hours from 13:00
+        Pattern p1 = Pattern.compile("(?i)(?:from\\s+)?(\\d{1,2})(?:[:\\.](\\d{2}))?\\s+every\\s+(\\d+)\\s+hours?");
+        Pattern p2 = Pattern.compile("(?i)every\\s+(\\d+)\\s+hours?\\s+(?:from|starting\\s+at)\\s+(\\d{1,2})(?:[:\\.](\\d{2}))?");
+
+        Matcher m1 = p1.matcher(s);
+        Matcher m2 = p2.matcher(s);
+
+        if (m1.find()) {
+            int startH = Integer.parseInt(m1.group(1));
+            int startM = m1.group(2) != null ? Integer.parseInt(m1.group(2)) : 0;
+            int interval = Integer.parseInt(m1.group(3));
+            return buildPeriodicHoursCron(startH, startM, interval);
+        } else if (m2.find()) {
+            int interval = Integer.parseInt(m2.group(1));
+            int startH = Integer.parseInt(m2.group(2));
+            int startM = m2.group(3) != null ? Integer.parseInt(m2.group(3)) : 0;
+            return buildPeriodicHoursCron(startH, startM, interval);
+        }
+
+        Pattern pEveryHours = Pattern.compile("(?i)every\\s+(\\d+)\\s+hours?");
+        Matcher mEH = pEveryHours.matcher(s);
+        if (mEH.find()) {
+            int n = Integer.parseInt(mEH.group(1));
+            return "0 */" + n + " * * *";
+        }
+
+        Pattern pEveryMins = Pattern.compile("(?i)every\\s+(\\d+)\\s+minutes?");
+        Matcher mEM = pEveryMins.matcher(s);
+        if (mEM.find()) {
+            int n = Integer.parseInt(mEM.group(1));
+            return "*/" + n + " * * * *";
+        }
+
+        Pattern pDaily = Pattern.compile("(?i)(?:daily|every\\s+day)\\s+at\\s+(\\d{1,2})(?:[:\\.](\\d{2}))?");
+        Matcher mDaily = pDaily.matcher(s);
+        if (mDaily.find()) {
+            int h = Integer.parseInt(mDaily.group(1));
+            int m = mDaily.group(2) != null ? Integer.parseInt(mDaily.group(2)) : 0;
+            return m + " " + h + " * * *";
+        }
+
+        // Standard 5-part cron
+        String[] parts = s.split("\\s+");
+        if (parts.length == 5) {
+            return s;
+        }
+
+        throw new IllegalArgumentException("Unable to parse recurrence schedule: '" + input + "'. "
+                + "Please provide a phrase like 'from 13.00 every 4 hours', 'daily at 09:00', or a 5-part cron expression.");
+    }
+
+    private static String buildPeriodicHoursCron(int startH, int startM, int intervalHours) {
+        if (intervalHours <= 0) intervalHours = 1;
+        Set<Integer> hours = new TreeSet<>();
+        int h = startH % 24;
+        for (int i = 0; i < 24; i++) {
+            hours.add(h);
+            h = (h + intervalHours) % 24;
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int hour : hours) {
+            if (sb.length() > 0) sb.append(",");
+            sb.append(hour);
+        }
+        return startM + " " + sb + " * * *";
+    }
+
+    /**
+     * Parses user-defined datetime string into an Instant.
+     * Supports ISO-8601 (e.g. 2026-12-15T13:00:00Z, 2026-12-15 13:00, 2026-12-15 13.00)
+     * as well as relative offsets (+10m, +4h, +1d, +60s).
+     */
+    public static Instant parseDatetime(String input) {
+        if (input == null || input.isBlank()) {
+            throw new IllegalArgumentException("Datetime expression cannot be empty.");
+        }
+        String s = input.trim();
+
+        // Relative offset (e.g. +4h, +30m, +1d, +60s)
+        if (s.startsWith("+") && s.length() >= 3) {
+            char unit = Character.toLowerCase(s.charAt(s.length() - 1));
+            long val = Long.parseLong(s.substring(1, s.length() - 1).trim());
+            Instant now = Instant.now();
+            return switch (unit) {
+                case 's' -> now.plus(val, ChronoUnit.SECONDS);
+                case 'm' -> now.plus(val, ChronoUnit.MINUTES);
+                case 'h' -> now.plus(val, ChronoUnit.HOURS);
+                case 'd' -> now.plus(val, ChronoUnit.DAYS);
+                default -> throw new IllegalArgumentException("Unsupported relative time unit: " + unit + " (use s, m, h, or d)");
+            };
+        }
+
+        // Try direct Instant parse (e.g. 2026-12-15T13:00:00Z)
+        try {
+            return Instant.parse(s);
+        } catch (Exception ignored) {}
+
+        // Try common date time formats
+        String[] patterns = {
+                "yyyy-MM-dd'T'HH:mm:ss",
+                "yyyy-MM-dd'T'HH:mm",
+                "yyyy-MM-dd HH:mm:ss",
+                "yyyy-MM-dd HH:mm",
+                "yyyy-MM-dd HH.mm"
+        };
+        for (String pattern : patterns) {
+            try {
+                DateTimeFormatter dtf = DateTimeFormatter.ofPattern(pattern);
+                LocalDateTime ldt = LocalDateTime.parse(s, dtf);
+                return ldt.atZone(ZoneId.systemDefault()).toInstant();
+            } catch (Exception ignored) {}
+        }
+
+        throw new IllegalArgumentException("Unable to parse datetime: '" + input + "'. "
+                + "Please provide an ISO datetime (e.g. '2026-12-15 13:00') or relative offset (e.g. '+4h', '+30m').");
+    }
+}
