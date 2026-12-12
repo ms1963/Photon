@@ -90,8 +90,9 @@ Press `Ctrl+C` to stop the server.
 > relative to the **current working directory**.
 > It stores its own data (memory, sessions, scheduled tasks, learned skills) in `~/.photon/`.
 
-> **About tests:** `mvn package` also runs all unit tests and the JaCoCo coverage check
-> (minimum 80 % line coverage); all tests pass. For a faster build you can add `-DskipTests`.
+> **About tests:** `mvn package` also runs all unit tests; all tests pass. For a faster build you
+> can add `-DskipTests`. (The JaCoCo coverage rule in `pom.xml` currently does not run, because the
+> surefire `argLine` replaces the JaCoCo agent, so you will see "Skipping JaCoCo execution".)
 > To run only the tests: `mvn test`. (`SearchServiceTest` makes real web requests and can take
 > about 20 seconds without internet access.)
 
