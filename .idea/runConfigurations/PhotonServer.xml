@@ -3,6 +3,7 @@
     <option name="MAIN_CLASS_NAME" value="io.photon.PhotonServer" />
     <module name="photon-agent" />
     <option name="VM_PARAMETERS" value="--enable-preview" />
+    <option name="WORKING_DIRECTORY" value="$PROJECT_DIR$" />
     <method v="2">
       <option name="Make" enabled="true" />
     </method>

@@ -1,6 +1,8 @@
 # ⚡ Photon Agent Platform (v2.5 Enterprise)
 
-> **Autonomous Agentic AI Platform** built on **Modern Java (JDK 27 with Preview Features)**, **Virtual Threads (Project Loom)**, and a resilient, sandboxed **ReACT (Reason + Act)** architecture with **Multimodal Document Attachments**, **Voice I/O (STT/TTS)**, and **Multi-Session Concurrency**.
+> 📘 **New here? Start with [SETUP.md](SETUP.md)**: JDK 21 setup, building with Maven or IntelliJ IDEA, and configuring an LLM (Ollama / OpenRouter).
+
+> **Autonomous Agentic AI Platform** built on **Modern Java (JDK 21 with Preview Features)**, **Virtual Threads (Project Loom)**, and a resilient, sandboxed **ReACT (Reason + Act)** architecture with **Multimodal Document Attachments**, **Voice I/O (STT/TTS)**, and **Multi-Session Concurrency**.
 
 ---
 
@@ -161,8 +163,24 @@ Post-Session Meta-Synthesis]
 
 ## 💻 Running the Platform
 
+See **[SETUP.md](SETUP.md)** for the full guide (prerequisites, JDK settings, `.env` / run-configuration examples, troubleshooting).
+
+### Quick start (command line, JDK 21 + Maven):
+```bash
+cp .env.example .env        # then set LLM_PROVIDER, LLM_MODEL, LLM_BASE_URL, LLM_API_KEY
+mvn clean package -DskipTests
+java --enable-preview -jar target/photon-agent-1.0.0-SNAPSHOT.jar
+```
+Open `http://localhost:8080`.
+
 ### In IntelliJ IDEA:
-1. Open the `photon` directory in IntelliJ IDEA.
-2. Confirm **Project SDK** is set to **Java 27** under `File > Project Structure`.
-3. Select the pre-configured run configuration **PhotonServer** and click **Run**.
+1. Open the project directory (the one containing `pom.xml`) in IntelliJ IDEA.
+2. Set **Project SDK** to **Java 21** under `File > Project Structure` (the build requires exactly JDK 21 because of `--enable-preview`).
+3. Select the pre-configured run configuration **PhotonServer** (working directory = project root) and click **Run**.
 4. Open `http://localhost:8080`.
+
+---
+
+## 📄 License
+
+Photon is released under the [MIT License](LICENSE). Copyright (c) 2026 Michael Stal (ms1963).

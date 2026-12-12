@@ -12,6 +12,14 @@
     <name>Photon Agentic Platform</name>
     <description>Enterprise-grade, high-throughput Agentic AI platform in Java (JDK 21+) with ReACT engine, multi-tier vector memory, persistent task scheduling, and multi-channel adapters.</description>
 
+    <licenses>
+        <license>
+            <name>MIT License</name>
+            <url>https://opensource.org/licenses/MIT</url>
+            <distribution>repo</distribution>
+        </license>
+    </licenses>
+
     <properties>
         <java.version>21</java.version>
         <maven.compiler.source>21</maven.compiler.source>
