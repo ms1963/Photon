@@ -23,14 +23,16 @@ class SecurityGuardrailsTest {
     @Test
     void validateAndResolvePath_insideSandbox_succeeds() {
         Path resolved = guardrails.validateAndResolvePath("sub/dir/file.txt");
-        assertThat(resolved).startsWith(tempSandbox);
+        // startsWithRaw: compare paths lexically; startsWith() calls toRealPath() and requires the file to exist
+        assertThat(resolved).startsWithRaw(tempSandbox);
         assertThat(resolved.endsWith("file.txt")).isTrue();
     }
 
     @Test
     void validateAndResolvePath_leadingSlash_normalizedInsideSandbox() {
         Path resolved = guardrails.validateAndResolvePath("/sub/file.txt");
-        assertThat(resolved).startsWith(tempSandbox);
+        assertThat(resolved).startsWithRaw(tempSandbox);
+        assertThat(resolved).isEqualTo(tempSandbox.resolve("sub/file.txt"));
     }
 
     @Test

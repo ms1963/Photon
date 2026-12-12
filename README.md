@@ -168,7 +168,7 @@ See **[SETUP.md](SETUP.md)** for the full guide (prerequisites, JDK settings, `.
 ### Quick start (command line, JDK 21 + Maven):
 ```bash
 cp .env.example .env        # then set LLM_PROVIDER, LLM_MODEL, LLM_BASE_URL, LLM_API_KEY
-mvn clean package -DskipTests
+mvn clean package
 java --enable-preview -jar target/photon-agent-1.0.0-SNAPSHOT.jar
 ```
 Open `http://localhost:8080`.

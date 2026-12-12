@@ -44,7 +44,8 @@ public class MemorySubsystem {
         String dateStr = DateTimeFormatter.ofPattern("yyyy-MM-dd")
                 .withZone(ZoneId.systemDefault()).format(Instant.now());
         Path file = episodicRoot.resolve(dateStr + "_" + sessionId + ".log");
-        String entry = String.format("[%s] [%s]: %s%n", Instant.now(), role.toUpperCase(), summary);
+        // Include the session id so recalled episodes (which merge several log files) stay attributable
+        String entry = String.format("[%s] [session:%s] [%s]: %s%n", Instant.now(), sessionId, role.toUpperCase(), summary);
         try {
             Files.writeString(file, entry, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
             String docId = "ep_" + UUID.randomUUID().toString().substring(0, 8);

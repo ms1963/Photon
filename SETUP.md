@@ -71,8 +71,8 @@ cd Photon
 ## 3. Build and run from the command line
 
 ```bash
-# Build the executable "fat" JAR (tests skipped; see note below)
-mvn clean package -DskipTests
+# Build the executable "fat" JAR (runs all unit tests; see note below)
+mvn clean package
 
 # Run it (from the project root!)
 java --enable-preview -jar target/photon-agent-1.0.0-SNAPSHOT.jar
@@ -90,10 +90,10 @@ Press `Ctrl+C` to stop the server.
 > relative to the **current working directory**.
 > It stores its own data (memory, sessions, scheduled tasks, learned skills) in `~/.photon/`.
 
-> **About tests:** `mvn package` without `-DskipTests` also runs the unit tests and the JaCoCo
-> coverage check (minimum 80 % line coverage). At the time of the first release, 3 of 92 tests fail
-> (`MemorySubsystemTest.episodicMemory_recordAndRecall` and 2 tests in `SecurityGuardrailsTest`).
-> That makes the build stop, so use `-DskipTests` to get a runnable JAR. To run the tests anyway: `mvn test`.
+> **About tests:** `mvn package` also runs all unit tests and the JaCoCo coverage check
+> (minimum 80 % line coverage); all tests pass. For a faster build you can add `-DskipTests`.
+> To run only the tests: `mvn test`. (`SearchServiceTest` makes real web requests and can take
+> about 20 seconds without internet access.)
 
 ---
 
@@ -262,7 +262,7 @@ in your shell. Any channel without its credentials simply stays in *STANDBY*.
 | `invalid source release 21 with --enable-preview` | You are building with a JDK other than 21. Fix `JAVA_HOME` (`mvn -v`) or the Project SDK / Maven Runner JRE in IntelliJ (section 4.2). |
 | `release version 21 not supported` / `UnsupportedClassVersionError` | The JDK is older than 21. Install JDK 21. |
 | `mvn: command not found` | Install Maven (`brew install maven`, `sdk install maven`, `apt install maven`) or use the Maven tool window in IntelliJ. |
-| Build fails with test failures or a JaCoCo coverage error | Build with `mvn clean package -DskipTests` (see the note in section 3). |
+| Build fails with test failures or a JaCoCo coverage error | Check that you use JDK 21 and run from the project root. To get a runnable JAR anyway, build with `mvn clean package -DskipTests` (see the note in section 3). |
 | `Address already in use` / port 8080 busy | Another program is using port 8080. Stop it; the port is fixed in `PhotonServer.java`. |
 | Agent answers `LLM call failed [401]` | `LLM_API_KEY` is missing or wrong (OpenRouter), or the key has no credits. |
 | `LLM call failed [404]` or a model-not-found error | Check `LLM_MODEL` (OpenRouter: `openai/gpt-4o-mini`; Ollama: run `ollama list`) and make sure `LLM_BASE_URL` ends with `/v1`. |
