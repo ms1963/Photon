@@ -35,14 +35,40 @@ public class DelegatedTaskScheduler {
             @JsonProperty("isOneOff") boolean isOneOff,
             @JsonProperty("runAt") Instant runAt,
             @JsonProperty("executed") boolean executed,
-            @JsonProperty("description") String description
+            @JsonProperty("description") String description,
+            @JsonProperty("status") String status,
+            @JsonProperty("lastRunTime") Instant lastRunTime,
+            @JsonProperty("lastOutput") String lastOutput,
+            @JsonProperty("lastError") String lastError,
+            @JsonProperty("executionCount") int executionCount
     ) {
+        public ScheduledTask(String id, String prompt, String scheduleExpr, boolean isOneOff, Instant runAt, boolean executed, String description) {
+            this(id, prompt, scheduleExpr, isOneOff, runAt, executed, description,
+                    executed ? "COMPLETED" : "PENDING", null, null, null, executed ? 1 : 0);
+        }
+
         public ScheduledTask(String id, String prompt, String scheduleExpr, boolean isOneOff, Instant runAt, boolean executed) {
             this(id, prompt, scheduleExpr, isOneOff, runAt, executed, null);
         }
 
+        public ScheduledTask withRunning() {
+            return new ScheduledTask(id, prompt, scheduleExpr, isOneOff, runAt, executed, description,
+                    "RUNNING", Instant.now(), lastOutput, null, executionCount);
+        }
+
         public ScheduledTask withExecuted(boolean done) {
-            return new ScheduledTask(id, prompt, scheduleExpr, isOneOff, runAt, done, description);
+            return new ScheduledTask(id, prompt, scheduleExpr, isOneOff, runAt, done, description,
+                    done ? "COMPLETED" : status, lastRunTime, lastOutput, lastError, executionCount);
+        }
+
+        public ScheduledTask withSuccess(String output) {
+            return new ScheduledTask(id, prompt, scheduleExpr, isOneOff, runAt, true, description,
+                    "COMPLETED", Instant.now(), output, null, executionCount + 1);
+        }
+
+        public ScheduledTask withFailure(String error) {
+            return new ScheduledTask(id, prompt, scheduleExpr, isOneOff, runAt, isOneOff, description,
+                    "FAILED", Instant.now(), lastOutput, error, executionCount + 1);
         }
     }
 
@@ -95,6 +121,13 @@ public class DelegatedTaskScheduler {
         return schedulePeriodic(prompt, cronExpression, null);
     }
 
+    public synchronized boolean triggerNow(String id) {
+        ScheduledTask task = tasks.get(id);
+        if (task == null) return false;
+        CompletableFuture.runAsync(() -> executeTask(task, task.isOneOff()));
+        return true;
+    }
+
     public synchronized boolean cancelTask(String id) {
         ScheduledTask task = tasks.remove(id);
         if (task != null) {
@@ -129,19 +162,39 @@ public class DelegatedTaskScheduler {
         oneOffExecutor.shutdownNow();
     }
 
+    public void executeTask(ScheduledTask task, boolean isOneOff) {
+        ScheduledTask current = tasks.get(task.id());
+        if (current != null) {
+            tasks.put(task.id(), current.withRunning());
+            persist();
+        }
+
+        try {
+            System.out.println("Executing Delegated Task [" + task.id() + "]: " + task.prompt());
+            var res = agentEngine.run("schedule-" + task.id(), task.prompt(), step -> {});
+            String answer = (res != null && res.finalAnswer() != null) ? res.finalAnswer() : "Task completed.";
+            ScheduledTask updated = tasks.get(task.id());
+            if (updated != null) {
+                tasks.put(task.id(), updated.withSuccess(answer));
+            }
+        } catch (Exception e) {
+            System.err.println("Delegated task execution failed [" + task.id() + "]: " + e.getMessage());
+            ScheduledTask updated = tasks.get(task.id());
+            if (updated != null) {
+                tasks.put(task.id(), updated.withFailure(e.getMessage()));
+            }
+        } finally {
+            if (isOneOff) {
+                oneOffFutures.remove(task.id());
+            }
+            persist();
+        }
+    }
+
     private void scheduleOneOffExecution(ScheduledTask task) {
         long delayMillis = Math.max(0, task.runAt().toEpochMilli() - Instant.now().toEpochMilli());
         ScheduledFuture<?> future = oneOffExecutor.schedule(() -> {
-            try {
-                System.out.println("Executing Delegated One-Off Task [" + task.id() + "]: " + task.prompt());
-                agentEngine.run("schedule-" + task.id(), task.prompt(), step -> {});
-            } catch (Exception e) {
-                System.err.println("Scheduled task execution failed: " + e.getMessage());
-            } finally {
-                oneOffFutures.remove(task.id());
-                tasks.put(task.id(), task.withExecuted(true));
-                persist();
-            }
+            executeTask(task, true);
         }, delayMillis, TimeUnit.MILLISECONDS);
 
         oneOffFutures.put(task.id(), future);
@@ -150,12 +203,7 @@ public class DelegatedTaskScheduler {
     private void schedulePeriodicExecution(ScheduledTask task) {
         try {
             String cronId = cronScheduler.schedule(task.scheduleExpr(), () -> {
-                try {
-                    System.out.println("Executing Recurring Periodic Task [" + task.id() + "]: " + task.prompt());
-                    agentEngine.run("schedule-" + task.id(), task.prompt(), step -> {});
-                } catch (Exception e) {
-                    System.err.println("Periodic task execution failed: " + e.getMessage());
-                }
+                executeTask(task, false);
             });
             cronJobIds.put(task.id(), cronId);
         } catch (Exception e) {
@@ -202,8 +250,8 @@ public class DelegatedTaskScheduler {
      * Examples:
      * - "from 13.00 every 4 hours" -> "0 1,5,9,13,17,21 * * *"
      * - "every 4 hours from 13:00" -> "0 1,5,9,13,17,21 * * *"
-     * - "every 4 hours" -> "0 * / 4 * * *"
-     * - "every 30 minutes" -> "* / 30 * * * *"
+     * - "every 4 hours" -> "0 *&#47;4 * * *"
+     * - "every 30 minutes" -> "*&#47;30 * * * *"
      * - "daily at 09:30" -> "30 9 * * *"
      */
     public static String parseCronOrRecurrence(String input) {
@@ -253,14 +301,14 @@ public class DelegatedTaskScheduler {
             return m + " " + h + " * * *";
         }
 
-        // Standard 5-part cron
+        // Direct 5-part cron pattern check
         String[] parts = s.split("\\s+");
         if (parts.length == 5) {
             return s;
         }
 
-        throw new IllegalArgumentException("Unable to parse recurrence schedule: '" + input + "'. "
-                + "Please provide a phrase like 'from 13.00 every 4 hours', 'daily at 09:00', or a 5-part cron expression.");
+        throw new IllegalArgumentException("Unsupported recurrence or cron format: '" + input +
+                "'. Supported formats include: 'from 13.00 every 4 hours', 'every 2 hours', 'every 30 minutes', 'daily at 08:00', or 5-part cron syntax (e.g. '0 */2 * * *').");
     }
 
     private static String buildPeriodicHoursCron(int startH, int startM, int intervalHours) {
@@ -273,24 +321,19 @@ public class DelegatedTaskScheduler {
         }
         StringBuilder sb = new StringBuilder();
         for (int hour : hours) {
-            if (sb.length() > 0) sb.append(",");
+            if (!sb.isEmpty()) sb.append(",");
             sb.append(hour);
         }
         return startM + " " + sb + " * * *";
     }
 
-    /**
-     * Parses user-defined datetime string into an Instant.
-     * Supports ISO-8601 (e.g. 2026-12-15T13:00:00Z, 2026-12-15 13:00, 2026-12-15 13.00)
-     * as well as relative offsets (+10m, +4h, +1d, +60s).
-     */
     public static Instant parseDatetime(String input) {
         if (input == null || input.isBlank()) {
-            throw new IllegalArgumentException("Datetime expression cannot be empty.");
+            throw new IllegalArgumentException("Datetime string cannot be empty.");
         }
         String s = input.trim();
 
-        // Relative offset (e.g. +4h, +30m, +1d, +60s)
+        // Relative syntax: +30m, +2h, +1d, +45s
         if (s.startsWith("+") && s.length() >= 3) {
             char unit = Character.toLowerCase(s.charAt(s.length() - 1));
             long val = Long.parseLong(s.substring(1, s.length() - 1).trim());
@@ -300,22 +343,24 @@ public class DelegatedTaskScheduler {
                 case 'm' -> now.plus(val, ChronoUnit.MINUTES);
                 case 'h' -> now.plus(val, ChronoUnit.HOURS);
                 case 'd' -> now.plus(val, ChronoUnit.DAYS);
-                default -> throw new IllegalArgumentException("Unsupported relative time unit: " + unit + " (use s, m, h, or d)");
+                default -> throw new IllegalArgumentException("Unknown relative time unit: " + unit + ". Use s, m, h, or d.");
             };
         }
 
-        // Try direct Instant parse (e.g. 2026-12-15T13:00:00Z)
+        // Try standard ISO-8601 Instant format (e.g. 2026-12-15T13:00:00Z)
         try {
             return Instant.parse(s);
         } catch (Exception ignored) {}
 
-        // Try common date time formats
+        // Try local datetime variations
         String[] patterns = {
                 "yyyy-MM-dd'T'HH:mm:ss",
                 "yyyy-MM-dd'T'HH:mm",
                 "yyyy-MM-dd HH:mm:ss",
                 "yyyy-MM-dd HH:mm",
-                "yyyy-MM-dd HH.mm"
+                "yyyy-MM-dd HH.mm",
+                "dd.MM.yyyy HH:mm:ss",
+                "dd.MM.yyyy HH:mm"
         };
         for (String pattern : patterns) {
             try {
@@ -325,7 +370,7 @@ public class DelegatedTaskScheduler {
             } catch (Exception ignored) {}
         }
 
-        throw new IllegalArgumentException("Unable to parse datetime: '" + input + "'. "
-                + "Please provide an ISO datetime (e.g. '2026-12-15 13:00') or relative offset (e.g. '+4h', '+30m').");
+        throw new IllegalArgumentException("Could not parse datetime: '" + input +
+                "'. Supported formats: ISO Instant (e.g. 2026-12-15T13:00:00Z), YYYY-MM-DD HH:mm, or relative (e.g. +30m, +2h, +1d).");
     }
 }

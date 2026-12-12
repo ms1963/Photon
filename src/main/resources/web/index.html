@@ -922,7 +922,7 @@
   
   <!-- Scheduled Tasks Sliding Drawer -->
   <div class="drawer-overlay" id="tasks-drawer" onclick="if(event.target===this) closeTasksDrawer()">
-    <div class="drawer-panel" style="max-width: 580px;">
+    <div class="drawer-panel" style="max-width: 680px;">
       <div class="drawer-header">
         <div class="drawer-title">⏰ Delegated Scheduled Tasks</div>
         <button class="btn" onclick="closeTasksDrawer()">✕</button>
@@ -1747,14 +1747,23 @@
       document.getElementById('tools-drawer').classList.remove('open');
     }
 
+    let tasksAutoRefreshInterval = null;
+
     function openTasksDrawer() {
       const drawer = document.getElementById('tasks-drawer');
       drawer.classList.add('open');
       loadTasks();
+      if (!tasksAutoRefreshInterval) {
+        tasksAutoRefreshInterval = setInterval(loadTasks, 5000);
+      }
     }
 
     function closeTasksDrawer() {
       document.getElementById('tasks-drawer').classList.remove('open');
+      if (tasksAutoRefreshInterval) {
+        clearInterval(tasksAutoRefreshInterval);
+        tasksAutoRefreshInterval = null;
+      }
     }
 
     function toggleTaskFormType() {
@@ -1770,7 +1779,6 @@
 
     async function loadTasks() {
       const listEl = document.getElementById('tasks-list');
-      listEl.innerHTML = '<p style="color:var(--text-muted); font-size:13px;">Loading scheduled tasks...</p>';
       try {
         const res = await fetch('/api/tasks', { headers: authHeaders() });
         if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -1783,21 +1791,70 @@
         let html = '';
         tasks.forEach(t => {
           const isOneOff = t.isOneOff;
-          const badgeColor = isOneOff ? 'rgba(59, 130, 246, 0.2)' : 'rgba(16, 185, 129, 0.2)';
-          const badgeTextColor = isOneOff ? '#60a5fa' : '#34d399';
+          const typeBadgeColor = isOneOff ? 'rgba(59, 130, 246, 0.2)' : 'rgba(16, 185, 129, 0.2)';
+          const typeBadgeTextColor = isOneOff ? '#60a5fa' : '#34d399';
           const typeLabel = isOneOff ? 'ONE-OFF' : 'RECURRING';
-          const scheduleLabel = isOneOff ? ('Run At: ' + (t.runAt || 'N/A') + (t.executed ? ' (Executed)' : '')) : ('Cron: ' + t.scheduleExpr + (t.description ? ' (' + t.description + ')' : ''));
+
+          const status = (t.status || (t.executed ? 'COMPLETED' : 'PENDING')).toUpperCase();
+          let statusBg = 'rgba(245, 158, 11, 0.2)';
+          let statusColor = '#fbbf24';
+          if (status === 'RUNNING') {
+            statusBg = 'rgba(147, 51, 234, 0.25)';
+            statusColor = '#c084fc';
+          } else if (status === 'COMPLETED') {
+            statusBg = 'rgba(16, 185, 129, 0.2)';
+            statusColor = '#34d399';
+          } else if (status === 'FAILED') {
+            statusBg = 'rgba(239, 68, 68, 0.2)';
+            statusColor = '#f87171';
+          }
+
+          const scheduleLabel = isOneOff
+            ? ('Run At: ' + (t.runAt ? new Date(t.runAt).toLocaleString() : 'Immediate/Specified'))
+            : ('Cron: ' + t.scheduleExpr + (t.description ? ' (' + t.description + ')' : ''));
+
+          let outputHtml = '';
+          if (t.lastOutput) {
+            outputHtml = `
+              <div style="margin-top:10px; background:var(--bg-secondary, #14171f); border-radius:6px; padding:10px 12px; font-size:12px; border:1px solid rgba(255,255,255,0.08);">
+                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+                  <span style="font-weight:600; color:var(--text-muted); font-size:11px;">📋 LATEST OUTPUT:</span>
+                  <span style="font-size:10px; color:var(--text-muted);">${t.lastRunTime ? new Date(t.lastRunTime).toLocaleTimeString() : ''}</span>
+                </div>
+                <div style="color:var(--text-main); white-space:pre-wrap; max-height:160px; overflow-y:auto; line-height:1.4; font-family:monospace; font-size:11.5px;">${escapeHtml(t.lastOutput)}</div>
+              </div>
+            `;
+          }
+
+          let errorHtml = '';
+          if (t.lastError) {
+            errorHtml = `
+              <div style="margin-top:8px; background:rgba(239, 68, 68, 0.1); border:1px solid rgba(239, 68, 68, 0.3); border-radius:6px; padding:8px 10px; font-size:11.5px; color:#fca5a5;">
+                ⚠️ <strong>Error:</strong> ${escapeHtml(t.lastError)}
+              </div>
+            `;
+          }
+
+          const runsInfo = t.executionCount > 0 ? ` &bull; Runs: ${t.executionCount}` : '';
+
           html += `
-            <div style="background:var(--bg-main); padding:12px; border-radius:8px; border:1px solid var(--border-color); margin-bottom:10px; display:flex; justify-content:space-between; align-items:flex-start;">
-              <div style="flex:1; padding-right:12px;">
-                <div style="display:flex; align-items:center; gap:8px; margin-bottom:6px;">
-                  <span style="background:${badgeColor}; color:${badgeTextColor}; font-size:10px; font-weight:700; padding:2px 6px; border-radius:4px;">${typeLabel}</span>
+            <div style="background:var(--bg-main); padding:14px; border-radius:10px; border:1px solid var(--border-color); margin-bottom:12px;">
+              <div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:8px;">
+                <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                  <span style="background:${typeBadgeColor}; color:${typeBadgeTextColor}; font-size:10px; font-weight:700; padding:2px 7px; border-radius:4px;">${typeLabel}</span>
+                  <span style="background:${statusBg}; color:${statusColor}; font-size:10px; font-weight:700; padding:2px 7px; border-radius:4px;">● ${status}</span>
                   <span style="font-family:monospace; font-size:11px; color:var(--text-muted);">${escapeHtml(t.id)}</span>
                 </div>
-                <div style="font-weight:600; font-size:13px; color:var(--text-main); margin-bottom:4px;">${escapeHtml(t.prompt)}</div>
-                <div style="font-size:11px; color:var(--text-muted);">${escapeHtml(scheduleLabel)}</div>
+                <div style="display:flex; gap:6px;">
+                  <button class="btn" style="padding:4px 8px; font-size:11px; background:rgba(59, 130, 246, 0.15); color:#60a5fa;" title="Trigger task immediately" onclick="triggerTaskNow('${t.id}')">▶ Run</button>
+                  <button class="btn" style="padding:4px 8px; font-size:11px; background:rgba(147, 51, 234, 0.15); color:#c084fc;" title="Open task conversation session in chat" onclick="openTaskSession('${t.id}')">💬 Chat</button>
+                  <button class="btn btn-danger" style="padding:4px 8px; font-size:11px;" title="Cancel scheduled task" onclick="cancelTask('${t.id}')">✕</button>
+                </div>
               </div>
-              <button class="btn btn-danger" style="padding:4px 8px; font-size:11px;" onclick="cancelTask('${t.id}')">Cancel</button>
+              <div style="font-weight:600; font-size:13.5px; color:var(--text-main); margin-bottom:6px; line-height:1.4;">${escapeHtml(t.prompt)}</div>
+              <div style="font-size:11.5px; color:var(--text-muted);">${escapeHtml(scheduleLabel)}${runsInfo}</div>
+              ${outputHtml}
+              ${errorHtml}
             </div>
           `;
         });
@@ -1805,6 +1862,31 @@
       } catch (e) {
         listEl.innerHTML = `<p style="color:var(--accent-red); font-size:13px;">Error loading tasks: ${escapeHtml(e.message)}</p>`;
       }
+    }
+
+    async function triggerTaskNow(id) {
+      try {
+        const res = await fetch('/api/tasks', {
+          method: 'POST',
+          headers: authHeaders(),
+          body: JSON.stringify({ action: 'trigger', id: id })
+        });
+        const data = await res.json();
+        if (res.ok && data.status === 'ok') {
+          showToast(`Task ${id} triggered for immediate execution!`, 'info');
+          loadTasks();
+        } else {
+          showToast(`Trigger failed: ${data.error || 'Unknown error'}`, 'error');
+        }
+      } catch (e) {
+        showToast('Error triggering task: ' + e.message, 'error');
+      }
+    }
+
+    function openTaskSession(id) {
+      const sessionId = 'schedule-' + id;
+      closeTasksDrawer();
+      switchSession(sessionId);
     }
 
     async function submitNewTask() {

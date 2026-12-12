@@ -106,6 +106,23 @@ class DelegatedTaskSchedulerTest {
     }
 
     @Test
+    void triggerNow_executesTaskImmediately() throws Exception {
+        Mockito.when(mockEngine.run(Mockito.anyString(), Mockito.anyString(), Mockito.any()))
+                .thenReturn(new io.photon.engine.ReActAgentEngine.RunResult("Completed output", java.util.List.of()));
+
+        String taskId = scheduler.scheduleOneOff("Trigger test", Instant.now().plusSeconds(3600));
+        boolean triggered = scheduler.triggerNow(taskId);
+        assertThat(triggered).isTrue();
+
+        // Give virtual thread moment to complete
+        Thread.sleep(200);
+
+        var task = scheduler.getTask(taskId).orElseThrow();
+        assertThat(task.status()).isEqualTo("COMPLETED");
+        assertThat(task.lastOutput()).isEqualTo("Completed output");
+    }
+
+    @Test
     void parseDatetime_relativeAndIso() {
         Instant t1 = DelegatedTaskScheduler.parseDatetime("+4h");
         assertThat(t1).isAfter(Instant.now().plusSeconds(3 * 3600));

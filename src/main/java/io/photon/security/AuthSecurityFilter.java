@@ -5,7 +5,6 @@ import com.sun.net.httpserver.HttpExchange;
 
 import java.io.IOException;
 import java.io.OutputStream;
-import java.net.URI;
 import java.nio.charset.StandardCharsets;
 
 public class AuthSecurityFilter extends Filter {
@@ -37,6 +36,15 @@ public class AuthSecurityFilter extends Filter {
 
     @Override
     public void doFilter(HttpExchange exchange, Chain chain) throws IOException {
+        // Preflight OPTIONS requests must bypass auth and carry CORS headers
+        if ("OPTIONS".equalsIgnoreCase(exchange.getRequestMethod())) {
+            exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
+            exchange.getResponseHeaders().set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
+            exchange.getResponseHeaders().set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key");
+            exchange.sendResponseHeaders(204, -1);
+            return;
+        }
+
         if (!isAuthEnabled()) {
             chain.doFilter(exchange);
             return;
@@ -82,9 +90,12 @@ public class AuthSecurityFilter extends Filter {
             }
         }
 
-        // Unauthorized
+        // Unauthorized: return 401 with CORS headers so browsers don't report generic "Failed to fetch"
         byte[] err = "{\"error\": \"Unauthorized. Valid API key required via Authorization Bearer header, X-API-Key, or ?token= query parameter.\"}".getBytes(StandardCharsets.UTF_8);
-        exchange.getResponseHeaders().set("Content-Type", "application/json");
+        exchange.getResponseHeaders().set("Content-Type", "application/json; charset=UTF-8");
+        exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
+        exchange.getResponseHeaders().set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
+        exchange.getResponseHeaders().set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key");
         exchange.sendResponseHeaders(401, err.length);
         try (OutputStream os = exchange.getResponseBody()) {
             os.write(err);

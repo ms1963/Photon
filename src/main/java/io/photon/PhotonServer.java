@@ -2,6 +2,8 @@ package io.photon;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import io.photon.channels.DiscordChannel;
@@ -33,7 +35,9 @@ import java.util.concurrent.*;
 
 public class PhotonServer {
     private static final int PORT = 8080;
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = new ObjectMapper()
+            .registerModule(new JavaTimeModule())
+            .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
 
     public static void main(String[] args) throws Exception {
         System.out.println("Starting Photon Agent Platform (Java 21+ Virtual Threads enabled)...");
@@ -427,13 +431,31 @@ public class PhotonServer {
                 return;
             }
 
-            String method = exchange.getRequestMethod().toUpperCase();
-            if ("GET".equals(method)) {
-                sendJson(exchange, 200, Map.of("tasks", scheduler.listTasks()));
-            } else if ("POST".equals(method)) {
-                try {
+            try {
+                String method = exchange.getRequestMethod().toUpperCase();
+                if ("GET".equals(method)) {
+                    sendJson(exchange, 200, Map.of("tasks", scheduler.listTasks()));
+                } else if ("POST".equals(method)) {
                     String reqBody = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
                     var jsonNode = MAPPER.readTree(reqBody);
+
+                    // Check if triggering an existing task
+                    String action = jsonNode.path("action").asText("");
+                    if ("trigger".equalsIgnoreCase(action)) {
+                        String taskId = jsonNode.path("id").asText("");
+                        if (taskId.isBlank()) {
+                            sendJson(exchange, 400, Map.of("error", "Task id is required to trigger"));
+                            return;
+                        }
+                        boolean triggered = scheduler.triggerNow(taskId);
+                        if (triggered) {
+                            sendJson(exchange, 200, Map.of("status", "ok", "message", "Task triggered", "id", taskId));
+                        } else {
+                            sendJson(exchange, 404, Map.of("error", "Task not found with id: " + taskId));
+                        }
+                        return;
+                    }
+
                     String prompt = jsonNode.path("prompt").asText("");
                     String type = jsonNode.path("type").asText("one_off");
                     String desc = jsonNode.path("description").asText("");
@@ -464,32 +486,35 @@ public class PhotonServer {
                     } else {
                         sendJson(exchange, 400, Map.of("error", "type must be 'one_off' or 'recurring'"));
                     }
-                } catch (Exception e) {
-                    sendJson(exchange, 400, Map.of("error", e.getMessage()));
-                }
-            } else if ("DELETE".equals(method)) {
-                String query = exchange.getRequestURI().getQuery();
-                String taskId = null;
-                if (query != null && query.contains("id=")) {
-                    taskId = query.substring(query.indexOf("id=") + 3);
-                    int amp = taskId.indexOf('&');
-                    if (amp >= 0) taskId = taskId.substring(0, amp);
-                }
-                if (taskId == null || taskId.isBlank()) {
-                    try {
-                        String reqBody = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-                        var jsonNode = MAPPER.readTree(reqBody);
-                        taskId = jsonNode.path("id").asText("");
-                    } catch (Exception ignored) {}
-                }
-                if (taskId != null && !taskId.isBlank()) {
-                    boolean cancelled = scheduler.cancelTask(taskId.trim());
-                    sendJson(exchange, 200, Map.of("status", "ok", "cancelled", cancelled, "id", taskId));
+                } else if ("DELETE".equals(method)) {
+                    String query = exchange.getRequestURI().getQuery();
+                    String taskId = null;
+                    if (query != null && query.contains("id=")) {
+                        taskId = query.substring(query.indexOf("id=") + 3);
+                        int amp = taskId.indexOf('&');
+                        if (amp >= 0) taskId = taskId.substring(0, amp);
+                    }
+                    if (taskId == null || taskId.isBlank()) {
+                        try {
+                            String reqBody = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+                            var jsonNode = MAPPER.readTree(reqBody);
+                            taskId = jsonNode.path("id").asText("");
+                        } catch (Exception ignored) {}
+                    }
+                    if (taskId != null && !taskId.isBlank()) {
+                        boolean cancelled = scheduler.cancelTask(taskId.trim());
+                        sendJson(exchange, 200, Map.of("status", "ok", "cancelled", cancelled, "id", taskId));
+                    } else {
+                        sendJson(exchange, 400, Map.of("error", "id parameter is required"));
+                    }
                 } else {
-                    sendJson(exchange, 400, Map.of("error", "id parameter is required"));
+                    sendJson(exchange, 405, Map.of("error", "Method Not Allowed"));
                 }
-            } else {
-                exchange.sendResponseHeaders(405, -1);
+            } catch (Exception e) {
+                System.err.println("Error in /api/tasks: " + e.getMessage());
+                try {
+                    sendJson(exchange, 500, Map.of("error", e.getMessage() != null ? e.getMessage() : "Internal server error"));
+                } catch (Exception ignored) {}
             }
         });
         tasksContext.getFilters().add(authFilter);
@@ -519,6 +544,7 @@ public class PhotonServer {
     }
 
     private static void sendJson(HttpExchange exchange, int status, Object data) throws IOException {
+        addCorsHeaders(exchange);
         byte[] bytes = MAPPER.writeValueAsBytes(data);
         exchange.getResponseHeaders().set("Content-Type", "application/json; charset=UTF-8");
         exchange.sendResponseHeaders(status, bytes.length);
