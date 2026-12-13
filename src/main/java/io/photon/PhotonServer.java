@@ -84,6 +84,7 @@ public class PhotonServer {
 
         EmbeddingModel embeddingModel = EmbeddingModel.of(provider, baseUrl, apiKey, "text-embedding-3-small");
         MemorySubsystem memory = new MemorySubsystem(photonHome.resolve("memory"), embeddingModel);
+        toolRegistry.registerMemoryTools(memory);
         SessionConversationStore sessionStore = new SessionConversationStore(photonHome.resolve("sessions"));
         AttachmentManager attachmentManager = new AttachmentManager(workspace.resolve("attachments"));
 
@@ -92,6 +93,7 @@ public class PhotonServer {
         );
 
         SelfEvolutionLearner learner = new SelfEvolutionLearner(llmClient, modelName, toolRegistry, skillEngine, skillsDir);
+        learner.setMemory(memory);
         DelegatedTaskScheduler scheduler = new DelegatedTaskScheduler(engine, photonHome.resolve("tasks.json"));
         toolRegistry.registerSchedulerTools(scheduler);
 
@@ -382,23 +384,51 @@ public class PhotonServer {
                 exchange.sendResponseHeaders(204, -1);
                 return;
             }
-            String query = exchange.getRequestURI().getQuery();
-            if (query != null && query.contains("topic=")) {
-                String topic = query.substring(query.indexOf("topic=") + 6);
-                int amp = topic.indexOf('&');
-                if (amp >= 0) topic = topic.substring(0, amp);
-                var contentOpt = memory.readWikiPage(topic);
-                if (contentOpt.isPresent()) {
-                    sendJson(exchange, 200, Map.of("topic", topic, "content", contentOpt.get()));
+            try {
+                String method = exchange.getRequestMethod().toUpperCase();
+                String topicParam = queryParam(exchange.getRequestURI().getRawQuery(), "topic");
+                if ("GET".equals(method)) {
+                    if (topicParam != null && !topicParam.isBlank()) {
+                        var contentOpt = memory.readWikiPage(topicParam);
+                        if (contentOpt.isPresent()) {
+                            sendJson(exchange, 200, Map.of("topic", topicParam, "content", contentOpt.get()));
+                        } else {
+                            sendJson(exchange, 404, Map.of("error", "Topic not found"));
+                        }
+                    } else {
+                        sendJson(exchange, 200, Map.of(
+                                "topics", memory.listWikiTopics(),
+                                "recentEpisodes", memory.recallRecentEpisodes(5),
+                                "workingMemory", memory.snapshotWorking()
+                        ));
+                    }
+                } else if ("POST".equals(method) || "PUT".equals(method)) {
+                    var json = MAPPER.readTree(exchange.getRequestBody());
+                    String topic = json.path("topic").asText("");
+                    String content = json.path("content").asText("");
+                    String mode = json.path("mode").asText("PUT".equals(method) ? "replace" : "append");
+                    if (topic.isBlank() || content.isBlank()) {
+                        sendJson(exchange, 400, Map.of("error", "topic and content are required"));
+                        return;
+                    }
+                    String slug = "replace".equalsIgnoreCase(mode)
+                            ? memory.updateWikiPage(topic, content)
+                            : memory.appendToWikiPage(topic, content);
+                    sendJson(exchange, 200, Map.of("status", "ok", "topic", slug));
+                } else if ("DELETE".equals(method)) {
+                    if (topicParam == null || topicParam.isBlank()) {
+                        sendJson(exchange, 400, Map.of("error", "topic parameter is required"));
+                        return;
+                    }
+                    sendJson(exchange, 200, Map.of("topic", topicParam, "deleted", memory.deleteWikiPage(topicParam)));
                 } else {
-                    sendJson(exchange, 404, Map.of("error", "Topic not found"));
+                    sendJson(exchange, 405, Map.of("error", "Method Not Allowed"));
                 }
-            } else {
-                sendJson(exchange, 200, Map.of(
-                        "topics", memory.listWikiTopics(),
-                        "recentEpisodes", memory.recallRecentEpisodes(5),
-                        "workingMemory", memory.snapshotWorking()
-                ));
+            } catch (IllegalArgumentException e) {
+                sendJson(exchange, 400, Map.of("error", String.valueOf(e.getMessage())));
+            } catch (Exception e) {
+                System.err.println("Error in /api/wiki: " + e.getMessage());
+                sendJson(exchange, 500, Map.of("error", e.getMessage() != null ? e.getMessage() : "Internal server error"));
             }
         });
         wikiContext.getFilters().add(authFilter);
@@ -539,8 +569,22 @@ public class PhotonServer {
 
     private static void addCorsHeaders(HttpExchange exchange) {
         exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
-        exchange.getResponseHeaders().set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
+        exchange.getResponseHeaders().set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
         exchange.getResponseHeaders().set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key");
+    }
+
+    /** Returns the URL-decoded value of a query parameter, or null if absent. */
+    static String queryParam(String rawQuery, String name) {
+        if (rawQuery == null || rawQuery.isEmpty()) return null;
+        for (String pair : rawQuery.split("&")) {
+            int eq = pair.indexOf('=');
+            String key = eq >= 0 ? pair.substring(0, eq) : pair;
+            if (key.equals(name)) {
+                String value = eq >= 0 ? pair.substring(eq + 1) : "";
+                return java.net.URLDecoder.decode(value, StandardCharsets.UTF_8);
+            }
+        }
+        return null;
     }
 
     private static void sendJson(HttpExchange exchange, int status, Object data) throws IOException {

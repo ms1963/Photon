@@ -120,4 +120,25 @@ class ToolRegistryTest {
             // JVM 27 bytecode compatibility guard for ASM
         }
     }
+
+    @Test
+    void wikiTools_writeReadAndList() throws Exception {
+        var memory = new io.photon.memory.MemorySubsystem(tempSandbox.resolve("mem"));
+        registry.registerMemoryTools(memory);
+        assertThat(registry.getTool("wiki_write")).isPresent();
+        assertThat(registry.isPermitted("wiki_write")).isTrue();
+
+        var res = registry.getTool("wiki_write").get().execute(Map.of("topic", "Favourite Colors", "content", "- The user likes blue"));
+        assertThat(res.isError()).isFalse();
+        assertThat(memory.listWikiTopics()).contains("favourite_colors");
+
+        var read = registry.getTool("wiki_read").get().execute(Map.of("topic", "Favourite Colors"));
+        assertThat(read.output()).contains("likes blue");
+
+        var list = registry.getTool("wiki_list").get().execute(Map.of());
+        assertThat(list.output()).contains("favourite_colors");
+
+        var missing = registry.getTool("wiki_write").get().execute(Map.of("topic", "x"));
+        assertThat(missing.isError()).isTrue();
+    }
 }

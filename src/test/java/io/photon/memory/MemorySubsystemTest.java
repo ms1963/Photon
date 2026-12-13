@@ -65,4 +65,34 @@ class MemorySubsystemTest {
         assertThat(results).isNotEmpty();
         assertThat(results.get(0)).contains("Quantum");
     }
+
+    @Test
+    void wikiAppend_accumulatesAndDeduplicates() {
+        memory.appendToWikiPage("User Preferences", "- Prefers concise answers");
+        memory.appendToWikiPage("user preferences", "- Uses Java 21");
+        memory.appendToWikiPage("User Preferences", "- Prefers concise answers");
+
+        String page = memory.readWikiPage("User Preferences").orElseThrow();
+        assertThat(page).startsWith("# Topic: User Preferences");
+        assertThat(page).contains("Prefers concise answers").contains("Uses Java 21");
+        assertThat(page.indexOf("Prefers concise answers")).isEqualTo(page.lastIndexOf("Prefers concise answers"));
+        assertThat(memory.listWikiTopics()).containsExactly("user_preferences");
+    }
+
+    @Test
+    void wikiDelete_removesPageAndSearchHit() {
+        memory.updateWikiPage("Temp Note", "Ephemeral zebra fact");
+        assertThat(memory.deleteWikiPage("Temp Note")).isTrue();
+        assertThat(memory.readWikiPage("Temp Note")).isEmpty();
+        assertThat(memory.listWikiTopics()).doesNotContain("temp_note");
+        assertThat(memory.searchLongTerm("ephemeral zebra", 3)).noneMatch(r -> r.contains("Ephemeral zebra"));
+    }
+
+    @Test
+    void wikiPages_surviveRestart() {
+        memory.appendToWikiPage("Project Photon", "Photon stores tasks in tasks.json");
+        MemorySubsystem reopened = new MemorySubsystem(tempDir, new LocalSemanticEmbeddingModel());
+        assertThat(reopened.listWikiTopics()).contains("project_photon");
+        assertThat(reopened.readWikiPage("project_photon")).get().asString().contains("tasks.json");
+    }
 }

@@ -1061,9 +1061,24 @@
         delBtn.className = 'session-del';
         delBtn.innerHTML = '&times;';
         delBtn.title = 'Delete Session';
+        // Two-click inline confirmation (native confirm() dialogs are suppressed in some browsers/webviews,
+        // which made the delete button silently do nothing)
         delBtn.onclick = (e) => {
           e.stopPropagation();
-          deleteSession(sess.id);
+          if (delBtn.dataset.armed === '1') {
+            deleteSession(sess.id);
+            return;
+          }
+          delBtn.dataset.armed = '1';
+          delBtn.innerHTML = 'Delete?';
+          delBtn.title = 'Click again to delete this session';
+          delBtn.style.color = 'var(--accent-red, #f87171)';
+          setTimeout(() => {
+            delBtn.dataset.armed = '';
+            delBtn.innerHTML = '&times;';
+            delBtn.title = 'Delete Session';
+            delBtn.style.color = '';
+          }, 3000);
         };
         tab.appendChild(delBtn);
 
@@ -1093,7 +1108,7 @@
 
       // Fetch history for this session
       try {
-        const res = await fetch(`/api/sessions/${sessionId}`, { headers: authHeaders() });
+        const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`, { headers: authHeaders() });
         if (res.ok) {
           const data = await res.json();
           renderSessionHistory(data.history || []);
@@ -1124,21 +1139,49 @@
       }
     }
 
+    function newLocalSessionId() {
+      return "session-" + Math.random().toString(36).substring(2, 10);
+    }
+
+    function startFreshLocalSession() {
+      // A fresh id that is only persisted on the server once the first message is sent
+      currentSessionId = newLocalSessionId();
+      stagedAttachments = [];
+      renderAttachmentTray();
+      renderSessionHistory([]);
+    }
+
     async function deleteSession(sessionId) {
-      if (!confirm('Are you sure you want to delete this session?')) return;
       try {
-        await fetch(`/api/sessions/${sessionId}`, {
+        const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`, {
           method: 'DELETE',
           headers: authHeaders()
         });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        // Remove the tab immediately instead of waiting for the next refresh
+        document.querySelectorAll('#sessions-tabs .session-tab').forEach(t => {
+          if (t.getAttribute('data-id') === sessionId) t.remove();
+        });
         showToast('Session deleted', 'info');
         if (currentSessionId === sessionId) {
-          createNewSession();
-        } else {
-          loadSessions();
+          if (window.speechSynthesis) window.speechSynthesis.cancel();
+          // Switch to the most recent remaining session, or start an unsaved one
+          let remaining = [];
+          try {
+            const listRes = await fetch('/api/sessions', { headers: authHeaders() });
+            if (listRes.ok) remaining = (await listRes.json()).filter(s => s.id !== sessionId);
+          } catch (ignored) {}
+          if (remaining.length > 0) {
+            currentSessionId = null;
+            await switchSession(remaining[0].id);
+            return;
+          }
+          startFreshLocalSession();
         }
+        loadSessions();
       } catch (e) {
         console.error("Failed to delete session:", e);
+        showToast('Failed to delete session: ' + e.message, 'error');
       }
     }
 
@@ -1688,13 +1731,32 @@
         if (res.ok) {
           const data = await res.json();
           let html = '<div style="display:flex; flex-direction:column; gap:16px;">';
-          html += '<div><h4 style="color:var(--accent-cyan); margin-bottom:8px;">📚 Wiki Topics</h4><ul style="padding-left:18px; color:var(--text-main); font-size:13px;">';
+          html += '<div><div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">'
+               + '<h4 style="color:var(--accent-cyan); margin:0;">📚 Wiki Topics</h4>'
+               + '<button class="btn" style="padding:3px 8px; font-size:11px;" onclick="openMemoryDrawer()" title="Refresh">⟳ Refresh</button></div>';
           if (data.topics && data.topics.length > 0) {
-            data.topics.forEach(t => html += `<li><strong>${escapeHtml(t)}</strong></li>`);
+            html += '<div style="display:flex; flex-wrap:wrap; gap:6px;">';
+            data.topics.forEach(t => {
+              html += `<button class="btn wiki-topic-btn" style="padding:4px 9px; font-size:12px;" data-topic="${escapeHtml(t)}">${escapeHtml(t)}</button>`;
+            });
+            html += '</div>';
           } else {
-            html += '<li style="color:var(--text-dim);">No wiki topics created yet.</li>';
+            html += '<p style="color:var(--text-dim); font-size:13px;">No wiki topics created yet. Ask Photon to remember something, or add a page below.</p>';
           }
-          html += '</ul></div>';
+          html += '<div id="wiki-page-view" style="margin-top:10px;"></div>';
+          html += `
+            <details style="margin-top:12px;">
+              <summary style="cursor:pointer; color:var(--text-muted); font-size:12.5px;">➕ Add / edit a wiki page</summary>
+              <div style="display:flex; flex-direction:column; gap:6px; margin-top:8px;">
+                <input id="wiki-topic-input" placeholder="Topic (e.g. User Preferences)" style="padding:7px; border-radius:6px; border:1px solid var(--border-color); background:var(--bg-main); color:var(--text-main);">
+                <textarea id="wiki-content-input" rows="5" placeholder="Markdown content" style="padding:7px; border-radius:6px; border:1px solid var(--border-color); background:var(--bg-main); color:var(--text-main); font-family:inherit;"></textarea>
+                <div style="display:flex; gap:6px;">
+                  <button class="btn" style="font-size:12px;" onclick="saveWikiPage('append')">Append</button>
+                  <button class="btn" style="font-size:12px;" onclick="saveWikiPage('replace')">Replace</button>
+                </div>
+              </div>
+            </details>`;
+          html += '</div>';
           html += '<div><h4 style="color:var(--accent-green); margin-bottom:8px;">📜 Recent Episodic Memory</h4>';
           if (data.recentEpisodes && data.recentEpisodes.length > 0) {
             data.recentEpisodes.forEach(ep => {
@@ -1705,9 +1767,61 @@
           }
           html += '</div></div>';
           content.innerHTML = html;
+          content.querySelectorAll('.wiki-topic-btn').forEach(b => b.onclick = () => viewWikiPage(b.dataset.topic));
+        } else {
+          content.innerHTML = `<p style="color:var(--accent-red)">Error loading memory: HTTP ${res.status}</p>`;
         }
       } catch (e) {
         content.innerHTML = `<p style="color:var(--accent-red)">Error loading memory: ${escapeHtml(e.message)}</p>`;
+      }
+    }
+
+    async function viewWikiPage(topic) {
+      const view = document.getElementById('wiki-page-view');
+      if (!view) return;
+      try {
+        const res = await fetch('/api/wiki?topic=' + encodeURIComponent(topic), { headers: authHeaders() });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+        view.innerHTML = `
+          <div style="background:rgba(255,255,255,0.03); border:1px solid var(--border-subtle); border-radius:8px; padding:10px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+              <strong style="font-size:12.5px;">${escapeHtml(topic)}</strong>
+              <button class="btn btn-danger" id="wiki-delete-btn" style="padding:2px 8px; font-size:11px;">Delete</button>
+            </div>
+            <div style="white-space:pre-wrap; font-size:12.5px; color:var(--text-main); max-height:320px; overflow-y:auto;">${escapeHtml(data.content || '')}</div>
+          </div>`;
+        const delBtn = document.getElementById('wiki-delete-btn');
+        delBtn.onclick = async () => {
+          if (delBtn.dataset.armed !== '1') { delBtn.dataset.armed = '1'; delBtn.textContent = 'Confirm delete'; return; }
+          const r = await fetch('/api/wiki?topic=' + encodeURIComponent(topic), { method: 'DELETE', headers: authHeaders() });
+          showToast(r.ok ? 'Wiki page deleted' : 'Delete failed', r.ok ? 'info' : 'error');
+          openMemoryDrawer();
+        };
+        const ti = document.getElementById('wiki-topic-input');
+        if (ti) ti.value = topic;
+      } catch (e) {
+        view.innerHTML = `<p style="color:var(--accent-red); font-size:12.5px;">Could not load page: ${escapeHtml(e.message)}</p>`;
+      }
+    }
+
+    async function saveWikiPage(mode) {
+      const topic = (document.getElementById('wiki-topic-input').value || '').trim();
+      const content = (document.getElementById('wiki-content-input').value || '').trim();
+      if (!topic || !content) { showToast('Topic and content are required', 'error'); return; }
+      try {
+        const res = await fetch('/api/wiki', {
+          method: 'POST',
+          headers: authHeaders(),
+          body: JSON.stringify({ topic, content, mode })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+        showToast('Wiki page saved: ' + data.topic, 'success');
+        await openMemoryDrawer();
+        viewWikiPage(data.topic);
+      } catch (e) {
+        showToast('Failed to save wiki page: ' + e.message, 'error');
       }
     }
 

@@ -112,6 +112,7 @@ Post-Session Meta-Synthesis]
 ### 6. Vector Database & Semantic Memory
 - **`VectorStore`**: Cosine similarity vector index stored durably in `vectors.json`.
 - **Dual Embeddings**: Calls remote `/v1/embeddings` when configured or falls back to a deterministic 128-dimensional local semantic n-gram vectorizer.
+- **LLM Wiki**: The agent maintains a persistent Markdown wiki (`~/.photon/memory/memory/wiki/`) through the tools `wiki_write`, `wiki_read`, `wiki_list` and `memory_search`. It writes pages when asked to remember something and, after each interaction, the self-evolution learner files durable knowledge automatically. Pages can be viewed, added, edited and deleted in the **Wiki / Memory** panel.
 
 ---
 
@@ -130,7 +131,10 @@ Post-Session Meta-Synthesis]
 | `POST` | `/api/agent/stream` | Initiates SSE stream for ReACT reasoning (`prompt`, `sessionId`, `attachmentIds`). |
 | `POST` | `/api/approval` | Resolves a pending HITL approval decision (`approvalId`, `approved`). |
 | `GET` / `POST` | `/api/tools` | Inspects tool registry or toggles tool permissions. |
-| `GET` | `/api/wiki` | Inspects persistent memory topics and episodic logs. |
+| `GET` | `/api/wiki` | Lists wiki topics, recent episodes and working memory; `?topic=<name>` returns a page. |
+| `POST` | `/api/wiki` | Adds to a wiki page (`{"topic", "content", "mode": "append"\|"replace"}`). |
+| `DELETE` | `/api/wiki?topic=<name>` | Deletes a wiki page. |
+| `GET` / `POST` / `DELETE` | `/api/tasks` | Lists, creates/triggers, or cancels scheduled tasks (persisted in `~/.photon/tasks.json`). |
 | `GET` | `/api/channels/status` | Returns real-time connectivity status across Telegram, Slack, Discord, Email, and Web. |
 
 ---

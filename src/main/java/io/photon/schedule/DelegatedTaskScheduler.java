@@ -4,7 +4,10 @@ import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import io.photon.engine.ReActAgentEngine;
 import it.sauronsoftware.cron4j.Scheduler;
@@ -84,7 +87,11 @@ public class DelegatedTaskScheduler {
     public DelegatedTaskScheduler(ReActAgentEngine agentEngine, Path storageFile) {
         this.agentEngine = agentEngine;
         this.storageFile = storageFile;
-        this.mapper = new ObjectMapper().registerModule(new JavaTimeModule());
+        this.mapper = new ObjectMapper()
+                .registerModule(new JavaTimeModule())
+                .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS)
+                .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
+        this.cronScheduler.setDaemon(true);
         this.cronScheduler.start();
         loadAndRecover();
     }
@@ -211,37 +218,104 @@ public class DelegatedTaskScheduler {
         }
     }
 
+    /**
+     * Writes all tasks to disk atomically (temp file + move) so that killing the JVM mid-write
+     * can never leave a truncated tasks file behind.
+     */
     private synchronized void persist() {
         if (storageFile == null) return;
         try {
             if (storageFile.getParent() != null) {
                 Files.createDirectories(storageFile.getParent());
             }
-            Files.writeString(storageFile, mapper.writeValueAsString(new ArrayList<>(tasks.values())));
+            List<ScheduledTask> snapshot = new ArrayList<>(tasks.values());
+            snapshot.sort(Comparator.comparing(ScheduledTask::id));
+            Path tmp = storageFile.resolveSibling(storageFile.getFileName() + ".tmp");
+            Files.writeString(tmp, mapper.writerWithDefaultPrettyPrinter().writeValueAsString(snapshot));
+            try {
+                Files.move(tmp, storageFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmp, storageFile, StandardCopyOption.REPLACE_EXISTING);
+            }
         } catch (IOException e) {
             System.err.println("Failed to persist scheduled tasks: " + e.getMessage());
         }
     }
 
+    /**
+     * Loads persisted tasks. Each entry is parsed individually so that one malformed entry does not
+     * drop all other tasks. If the file cannot be parsed at all it is backed up and never overwritten
+     * with an empty list.
+     */
     private synchronized void loadAndRecover() {
-        if (storageFile == null || !Files.exists(storageFile)) return;
+        if (storageFile == null) return;
+        Path source = storageFile;
+        Path tmp = storageFile.resolveSibling(storageFile.getFileName() + ".tmp");
+        if (!Files.exists(source) && Files.exists(tmp)) {
+            source = tmp; // crash happened between write and move
+        }
+        if (!Files.exists(source)) return;
+
+        JsonNode root;
         try {
-            String content = Files.readString(storageFile);
+            String content = Files.readString(source);
             if (content.isBlank()) return;
-            List<ScheduledTask> loaded = mapper.readValue(content, new TypeReference<>() {});
-            for (ScheduledTask task : loaded) {
+            root = mapper.readTree(content);
+        } catch (Exception e) {
+            backupCorruptFile(source, e);
+            return;
+        }
+        if (root == null || !root.isArray()) {
+            backupCorruptFile(source, new IOException("expected a JSON array"));
+            return;
+        }
+
+        int skipped = 0;
+        for (JsonNode node : root) {
+            try {
+                ScheduledTask task = mapper.treeToValue(node, ScheduledTask.class);
+                if (task == null || task.id() == null || task.id().isBlank()) { skipped++; continue; }
+                if ("RUNNING".equals(task.status())) {
+                    // The previous process was stopped while this task was running
+                    task = new ScheduledTask(task.id(), task.prompt(), task.scheduleExpr(), task.isOneOff(), task.runAt(),
+                            task.executed(), task.description(), task.executed() ? "COMPLETED" : "PENDING",
+                            task.lastRunTime(), task.lastOutput(), "Interrupted by shutdown", task.executionCount());
+                }
                 tasks.put(task.id(), task);
                 if (task.isOneOff()) {
-                    if (!task.executed()) {
+                    if (!task.executed() && task.runAt() != null) {
                         scheduleOneOffExecution(task);
                     }
                 } else if (task.scheduleExpr() != null) {
                     schedulePeriodicExecution(task);
                 }
+            } catch (Exception e) {
+                skipped++;
+                System.err.println("Skipping unreadable scheduled task entry: " + e.getMessage());
             }
-            System.out.println("Recovered " + tasks.size() + " scheduled tasks from persistent storage.");
-        } catch (Exception e) {
-            System.err.println("Failed to recover scheduled tasks: " + e.getMessage());
+        }
+        System.out.println("Recovered " + tasks.size() + " scheduled tasks from persistent storage"
+                + (skipped > 0 ? " (" + skipped + " unreadable entries skipped)." : "."));
+        if (skipped > 0) {
+            backupCorruptFile(source, null); // the original is preserved before the file is rewritten
+        }
+        if (source != storageFile || skipped > 0) {
+            persist(); // normalise the file to the current format
+        }
+    }
+
+    private void backupCorruptFile(Path source, Exception cause) {
+        try {
+            Path backup = source.resolveSibling(source.getFileName() + ".corrupt-" + System.currentTimeMillis());
+            Files.copy(source, backup, StandardCopyOption.REPLACE_EXISTING);
+            if (cause != null) {
+                System.err.println("Failed to recover scheduled tasks from " + source + " (" + cause.getMessage()
+                        + "). The original content was preserved in " + backup);
+            } else {
+                System.err.println("Backed up original tasks file to " + backup);
+            }
+        } catch (IOException e) {
+            System.err.println("Failed to back up tasks file: " + e.getMessage());
         }
     }
 

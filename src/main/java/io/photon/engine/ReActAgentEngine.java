@@ -71,6 +71,8 @@ public class ReActAgentEngine {
     }
 
     public RunResult run(String sessionId, String userPrompt, List<Attachment> attachments, Consumer<AgentStep> stepListener) {
+        // Used to drop the session write if the user deletes the session while this run is in flight
+        final long runStartedAt = System.currentTimeMillis();
         List<AgentStep> trace = new ArrayList<>();
         List<Message> conversation = new ArrayList<>();
 
@@ -85,6 +87,16 @@ public class ReActAgentEngine {
                 - Reason (Thought) concisely before acting.
                 - Act by invoking registered tools.
                 - Inspect Tool Observations to determine the next step or final resolution.
+                
+                [LLM WIKI / LONG-TERM KNOWLEDGE]:
+                - You own a persistent LLM Wiki. Pages are ONLY created or changed through the wiki_write tool
+                  (never via file-writing tools or Python).
+                - When the user asks you to remember, note, save, store or add something (to the wiki/memory),
+                  you MUST call wiki_write with a concise topic and markdown content.
+                - Also call wiki_write on your own when you learn durable, reusable knowledge: user preferences,
+                  facts about the user's projects, decisions, or procedures that worked.
+                - Never claim that something was saved to the wiki unless wiki_write returned success in this turn.
+                - Use wiki_list / wiki_read / memory_search to consult existing knowledge.
                 
                 %s
                 
@@ -210,7 +222,7 @@ public class ReActAgentEngine {
 
                 Message assistantMsg = Message.assistant(answer);
                 sessionDelta.add(assistantMsg);
-                sessionStore.appendAll(sessionId, sessionDelta);
+                sessionStore.appendAll(sessionId, sessionDelta, runStartedAt);
 
                 memory.recordEpisode(sessionId, "user", sanitizedInput);
                 memory.recordEpisode(sessionId, "assistant", answer);
@@ -284,7 +296,7 @@ public class ReActAgentEngine {
 
         String fallbackAnswer = "Exceeded maximum reasoning steps.";
         sessionDelta.add(Message.assistant(fallbackAnswer));
-        sessionStore.appendAll(sessionId, sessionDelta);
+        sessionStore.appendAll(sessionId, sessionDelta, runStartedAt);
         return new RunResult(fallbackAnswer, trace);
     }
 

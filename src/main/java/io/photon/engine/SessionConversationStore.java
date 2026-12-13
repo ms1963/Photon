@@ -8,6 +8,7 @@ import io.photon.llm.LlmClient.Message;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
@@ -49,6 +50,8 @@ public class SessionConversationStore {
     private final Path storageDirectory;
     private final Map<String, SessionRecord> sessionCache = new ConcurrentHashMap<>();
     private final Map<String, ReentrantLock> sessionLocks = new ConcurrentHashMap<>();
+    /** Deletion timestamps (by sanitized id) used to stop in-flight agent runs from resurrecting deleted sessions. */
+    private final Map<String, Long> deletedAt = new ConcurrentHashMap<>();
     private final ObjectMapper mapper = new ObjectMapper()
             .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
     private final int maxMessagesPerSession;
@@ -78,20 +81,28 @@ public class SessionConversationStore {
         String title = (optionalTitle != null && !optionalTitle.isBlank()) ? optionalTitle.trim() : "New Session";
         long now = System.currentTimeMillis();
         SessionRecord record = new SessionRecord(id, title, now, now, new ArrayList<>());
-        sessionCache.put(id, record);
-        persistSession(id, record);
+        String key = keyOf(id);
+        ReentrantLock lock = getLockFor(key);
+        lock.lock();
+        try {
+            deletedAt.remove(key);
+            sessionCache.put(key, record);
+            persistSession(key, record);
+        } finally {
+            lock.unlock();
+        }
         return id;
     }
 
     public List<SessionMetadata> listSessions() {
-        // Load any un-cached sessions from disk
+        // Load any un-cached sessions from disk (cache keys are the sanitized ids == file names)
         if (storageDirectory != null && Files.exists(storageDirectory)) {
             try (var stream = Files.list(storageDirectory)) {
-                stream.filter(p -> p.toString().endsWith(".json")).forEach(p -> {
+                stream.filter(p -> p.getFileName().toString().endsWith(".json")).forEach(p -> {
                     String filename = p.getFileName().toString();
-                    String sessId = filename.substring(0, filename.length() - 5);
-                    if (!sessionCache.containsKey(sessId)) {
-                        loadSessionFromDisk(sessId);
+                    String key = filename.substring(0, filename.length() - 5);
+                    if (!sessionCache.containsKey(key)) {
+                        loadSessionFromDisk(key);
                     }
                 });
             } catch (IOException ignored) {}
@@ -119,99 +130,119 @@ public class SessionConversationStore {
         return list;
     }
 
+    /** Returns true if the session exists in memory or on disk. */
+    public boolean exists(String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) return false;
+        String key = keyOf(sessionId);
+        return sessionCache.containsKey(key)
+                || (storageDirectory != null && Files.exists(storageDirectory.resolve(key + ".json")));
+    }
+
+    /**
+     * Returns the history of a session. Reading never creates a session, so viewing a deleted
+     * (or unknown) session id does not make it re-appear in the session list.
+     */
     public List<Message> getHistory(String sessionId) {
         if (sessionId == null || sessionId.isBlank()) return List.of();
-        ReentrantLock lock = getLockFor(sessionId);
+        String key = keyOf(sessionId);
+        ReentrantLock lock = getLockFor(key);
         lock.lock();
         try {
-            SessionRecord record = getOrCreateRecord(sessionId);
-            return new ArrayList<>(record.messages);
+            SessionRecord record = sessionCache.get(key);
+            if (record == null) record = loadSessionFromDisk(key);
+            return record == null ? new ArrayList<>() : new ArrayList<>(record.messages);
         } finally {
             lock.unlock();
         }
     }
 
     public void append(String sessionId, Message message) {
-        if (sessionId == null || sessionId.isBlank() || message == null) return;
-        ReentrantLock lock = getLockFor(sessionId);
-        lock.lock();
-        SessionRecord copyToPersist;
-        try {
-            SessionRecord record = getOrCreateRecord(sessionId);
-            record.messages.add(message);
-            record.updatedAtMillis = System.currentTimeMillis();
+        if (message == null) return;
+        appendAll(sessionId, List.of(message), Long.MAX_VALUE);
+    }
 
-            // Auto-title session if it has default title and first message is user
-            if (("New Session".equals(record.title) || record.title.startsWith("Session "))
-                    && "user".equalsIgnoreCase(message.role())) {
-                String text = message.textContent();
-                if (text != null && !text.isBlank()) {
-                    String candidate = text.trim().replaceAll("\\s+", " ");
-                    if (candidate.length() > 32) {
-                        candidate = candidate.substring(0, 32).trim() + "...";
-                    }
-                    record.title = candidate;
-                }
+    public void appendAll(String sessionId, List<Message> messages) {
+        appendAll(sessionId, messages, Long.MAX_VALUE);
+    }
+
+    /**
+     * Appends messages to a session.
+     *
+     * @param writerStartedAtMillis when the writer (e.g. an agent run) started. If the session was deleted
+     *                              after that point, the write is dropped so an in-flight run cannot resurrect
+     *                              a session the user just deleted. Use {@link Long#MAX_VALUE} to always write.
+     * @return true if the messages were stored
+     */
+    public boolean appendAll(String sessionId, List<Message> messages, long writerStartedAtMillis) {
+        if (sessionId == null || sessionId.isBlank() || messages == null || messages.isEmpty()) return false;
+        String key = keyOf(sessionId);
+        ReentrantLock lock = getLockFor(key);
+        lock.lock();
+        try {
+            Long deletedTime = deletedAt.get(key);
+            if (deletedTime != null && deletedTime >= writerStartedAtMillis) {
+                return false; // session was deleted while this writer was running
             }
+            deletedAt.remove(key);
+
+            SessionRecord record = getOrCreateRecord(key, sessionId);
+            for (Message message : messages) {
+                if (message == null) continue;
+                record.messages.add(message);
+                autoTitle(record, message);
+            }
+            record.updatedAtMillis = System.currentTimeMillis();
 
             // Enforce sliding window
             while (record.messages.size() > maxMessagesPerSession) {
                 record.messages.remove(0);
             }
-
-            copyToPersist = new SessionRecord(
-                    record.id, record.title, record.createdAtMillis, record.updatedAtMillis,
-                    new ArrayList<>(record.messages)
-            );
+            // Persist while holding the lock so a concurrent delete cannot be overwritten by a stale write
+            persistSession(key, record);
+            return true;
         } finally {
             lock.unlock();
         }
-
-        // Persist to disk outside critical section lock
-        persistSession(sessionId, copyToPersist);
     }
 
-    public void appendAll(String sessionId, List<Message> messages) {
-        if (sessionId == null || sessionId.isBlank() || messages == null || messages.isEmpty()) return;
-        ReentrantLock lock = getLockFor(sessionId);
-        lock.lock();
-        SessionRecord copyToPersist;
-        try {
-            SessionRecord record = getOrCreateRecord(sessionId);
-            record.messages.addAll(messages);
-            record.updatedAtMillis = System.currentTimeMillis();
-
-            while (record.messages.size() > maxMessagesPerSession) {
-                record.messages.remove(0);
+    private static void autoTitle(SessionRecord record, Message message) {
+        // Auto-title session if it has a default title and the message is from the user
+        if ((record.title == null || "New Session".equals(record.title) || record.title.startsWith("Session "))
+                && "user".equalsIgnoreCase(message.role())) {
+            String text = message.textContent();
+            if (text != null && !text.isBlank()) {
+                String candidate = text.trim().replaceAll("\\s+", " ");
+                if (candidate.length() > 32) {
+                    candidate = candidate.substring(0, 32).trim() + "...";
+                }
+                record.title = candidate;
             }
-
-            copyToPersist = new SessionRecord(
-                    record.id, record.title, record.createdAtMillis, record.updatedAtMillis,
-                    new ArrayList<>(record.messages)
-            );
-        } finally {
-            lock.unlock();
         }
-
-        persistSession(sessionId, copyToPersist);
     }
 
+    /**
+     * Deletes a session from memory and disk.
+     *
+     * @return true if the session existed and is now gone
+     */
     public boolean clearSession(String sessionId) {
         if (sessionId == null || sessionId.isBlank()) return false;
-        ReentrantLock lock = getLockFor(sessionId);
+        String key = keyOf(sessionId);
+        ReentrantLock lock = getLockFor(key);
         lock.lock();
         try {
-            sessionCache.remove(sessionId);
-            sessionLocks.remove(sessionId);
+            boolean existed = sessionCache.remove(key) != null;
+            deletedAt.put(key, System.currentTimeMillis());
             if (storageDirectory != null) {
-                Path file = storageDirectory.resolve(sanitizeSessionId(sessionId) + ".json");
+                Path file = storageDirectory.resolve(key + ".json");
                 try {
-                    return Files.deleteIfExists(file);
+                    existed |= Files.deleteIfExists(file);
                 } catch (IOException e) {
+                    System.err.println("Failed to delete session file " + file + ": " + e.getMessage());
                     return false;
                 }
             }
-            return true;
+            return existed;
         } finally {
             lock.unlock();
         }
@@ -219,61 +250,71 @@ public class SessionConversationStore {
 
     public void renameSession(String sessionId, String newTitle) {
         if (sessionId == null || sessionId.isBlank() || newTitle == null || newTitle.isBlank()) return;
-        ReentrantLock lock = getLockFor(sessionId);
+        String key = keyOf(sessionId);
+        ReentrantLock lock = getLockFor(key);
         lock.lock();
-        SessionRecord copyToPersist;
         try {
-            SessionRecord record = getOrCreateRecord(sessionId);
+            SessionRecord record = getOrCreateRecord(key, sessionId);
             record.title = newTitle.trim();
             record.updatedAtMillis = System.currentTimeMillis();
-            copyToPersist = new SessionRecord(
-                    record.id, record.title, record.createdAtMillis, record.updatedAtMillis,
-                    new ArrayList<>(record.messages)
-            );
+            deletedAt.remove(key);
+            persistSession(key, record);
         } finally {
             lock.unlock();
         }
-
-        persistSession(sessionId, copyToPersist);
     }
 
-    private SessionRecord getOrCreateRecord(String sessionId) {
-        SessionRecord record = sessionCache.get(sessionId);
+    private SessionRecord getOrCreateRecord(String key, String sessionId) {
+        SessionRecord record = sessionCache.get(key);
         if (record == null) {
-            record = loadSessionFromDisk(sessionId);
+            record = loadSessionFromDisk(key);
             if (record == null) {
                 long now = System.currentTimeMillis();
                 record = new SessionRecord(sessionId, "Session " + sessionId, now, now, new ArrayList<>());
             }
-            sessionCache.put(sessionId, record);
+            sessionCache.put(key, record);
         }
         return record;
     }
 
-    private SessionRecord loadSessionFromDisk(String sessionId) {
+    private SessionRecord loadSessionFromDisk(String key) {
         if (storageDirectory == null) return null;
-        Path file = storageDirectory.resolve(sanitizeSessionId(sessionId) + ".json");
+        Path file = storageDirectory.resolve(key + ".json");
         if (!Files.exists(file)) return null;
 
         try {
             String json = Files.readString(file);
             SessionRecord record = mapper.readValue(json, SessionRecord.class);
             if (record != null) {
-                sessionCache.put(sessionId, record);
+                if (record.id == null) record.id = key;
+                if (record.messages == null) record.messages = new ArrayList<>();
+                sessionCache.put(key, record);
                 return record;
             }
-        } catch (Exception ignored) {}
+        } catch (Exception e) {
+            System.err.println("Failed to load session file " + file + ": " + e.getMessage());
+        }
         return null;
     }
 
-    private void persistSession(String sessionId, SessionRecord record) {
+    private void persistSession(String key, SessionRecord record) {
         if (storageDirectory == null || record == null) return;
         try {
-            Path file = storageDirectory.resolve(sanitizeSessionId(sessionId) + ".json");
-            Files.writeString(file, mapper.writeValueAsString(record));
+            Path file = storageDirectory.resolve(key + ".json");
+            Path tmp = storageDirectory.resolve(key + ".json.tmp");
+            Files.writeString(tmp, mapper.writeValueAsString(record));
+            try {
+                Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+                Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
+            }
         } catch (IOException e) {
-            System.err.println("Failed to persist session " + sessionId + ": " + e.getMessage());
+            System.err.println("Failed to persist session " + key + ": " + e.getMessage());
         }
+    }
+
+    private static String keyOf(String sessionId) {
+        return sanitizeSessionId(sessionId);
     }
 
     public static String sanitizeSessionId(String sessionId) {

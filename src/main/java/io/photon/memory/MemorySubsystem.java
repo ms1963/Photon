@@ -1,6 +1,7 @@
 package io.photon.memory;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.*;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -110,33 +111,107 @@ public class MemorySubsystem {
         }
     }
 
-    public synchronized void updateWikiPage(String topic, String markdownContent) {
-        String cleanSlug = topic.toLowerCase().replaceAll("[^a-z0-9_-]", "_") + ".md";
-        Path target = wikiRoot.resolve(cleanSlug);
+    /** Normalizes a topic name to the file slug used on disk (without the .md extension). */
+    public static String wikiSlug(String topic) {
+        String slug = topic == null ? "" : topic.trim().toLowerCase().replaceAll("[^a-z0-9_-]", "_");
+        slug = slug.replaceAll("_+", "_").replaceAll("^_|_$", "");
+        if (slug.isEmpty()) throw new IllegalArgumentException("Wiki topic must contain letters or digits.");
+        return slug;
+    }
+
+    /** Creates or replaces a wiki page. Returns the slug of the written page. */
+    public synchronized String updateWikiPage(String topic, String markdownContent) {
+        String slug = wikiSlug(topic);
+        writeWikiPage(slug, topic.trim(), markdownContent == null ? "" : markdownContent.strip());
+        return slug;
+    }
+
+    /**
+     * Appends content to a wiki page (creating it if needed), so existing knowledge is never lost.
+     * Returns the slug of the written page.
+     */
+    public synchronized String appendToWikiPage(String topic, String markdownContent) {
+        String slug = wikiSlug(topic);
+        String addition = markdownContent == null ? "" : markdownContent.strip();
+        String existing = readWikiBody(slug);
+        if (existing != null && existing.contains(addition)) {
+            return slug; // already recorded, avoid duplicates
+        }
+        String body = (existing == null || existing.isBlank()) ? addition : existing.strip() + "\n\n" + addition;
+        writeWikiPage(slug, displayTitleOf(slug).orElse(topic.trim()), body);
+        return slug;
+    }
+
+    public synchronized boolean deleteWikiPage(String topic) {
+        String slug = wikiSlug(topic);
         try {
-            String fullDoc = "# Topic: " + topic + "\nLast Updated: " + Instant.now() + "\n\n" + markdownContent;
-            Files.writeString(target, fullDoc);
-            float[] emb = embeddingModel.embed(topic + " " + markdownContent);
-            vectorStore.upsert("wiki_" + cleanSlug, "Wiki [" + topic + "]: " + markdownContent, emb, Map.of("type", "wiki", "topic", topic));
+            vectorStore.delete("wiki_" + slug + ".md");
+            return Files.deleteIfExists(wikiRoot.resolve(slug + ".md"));
         } catch (IOException e) {
-            System.err.println("Wiki write error: " + e.getMessage());
+            return false;
         }
     }
 
     public Optional<String> readWikiPage(String topic) {
-        String cleanSlug = topic.toLowerCase().replaceAll("[^a-z0-9_-]", "_") + ".md";
-        Path target = wikiRoot.resolve(cleanSlug);
+        String slug;
+        try { slug = wikiSlug(topic); } catch (IllegalArgumentException e) { return Optional.empty(); }
+        Path target = wikiRoot.resolve(slug + ".md");
         if (Files.exists(target)) {
             try { return Optional.of(Files.readString(target)); } catch (IOException ignored) {}
         }
         return Optional.empty();
     }
 
+    /** Returns the slugs of all wiki pages, sorted alphabetically. */
     public List<String> listWikiTopics() {
         try (var stream = Files.list(wikiRoot)) {
-            return stream.map(p -> p.getFileName().toString().replace(".md", "")).toList();
+            return stream.filter(p -> p.getFileName().toString().endsWith(".md"))
+                    .map(p -> p.getFileName().toString().replaceFirst("\\.md$", ""))
+                    .sorted()
+                    .toList();
         } catch (IOException e) {
             return List.of();
+        }
+    }
+
+    private static final String TITLE_PREFIX = "# Topic: ";
+    private static final String UPDATED_PREFIX = "Last Updated: ";
+
+    private void writeWikiPage(String slug, String title, String body) {
+        Path target = wikiRoot.resolve(slug + ".md");
+        try {
+            String fullDoc = TITLE_PREFIX + title + "\n" + UPDATED_PREFIX + Instant.now() + "\n\n" + body + "\n";
+            Path tmp = wikiRoot.resolve(slug + ".md.tmp");
+            Files.writeString(tmp, fullDoc);
+            Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+            float[] emb = embeddingModel.embed(title + " " + body);
+            vectorStore.upsert("wiki_" + slug + ".md", "Wiki [" + title + "]: " + body, emb, Map.of("type", "wiki", "topic", title));
+        } catch (IOException e) {
+            throw new UncheckedIOException("Wiki write error: " + e.getMessage(), e);
+        }
+    }
+
+    /** Page content without the generated title/timestamp header, or null if the page does not exist. */
+    private String readWikiBody(String slug) {
+        Path target = wikiRoot.resolve(slug + ".md");
+        if (!Files.exists(target)) return null;
+        try {
+            List<String> lines = new ArrayList<>(Files.readAllLines(target));
+            if (!lines.isEmpty() && lines.get(0).startsWith(TITLE_PREFIX)) lines.remove(0);
+            if (!lines.isEmpty() && lines.get(0).startsWith(UPDATED_PREFIX)) lines.remove(0);
+            return String.join("\n", lines).strip();
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private Optional<String> displayTitleOf(String slug) {
+        Path target = wikiRoot.resolve(slug + ".md");
+        if (!Files.exists(target)) return Optional.empty();
+        try (var lines = Files.lines(target)) {
+            return lines.findFirst().filter(l -> l.startsWith(TITLE_PREFIX)).map(l -> l.substring(TITLE_PREFIX.length()).trim());
+        } catch (IOException e) {
+            return Optional.empty();
         }
     }
 

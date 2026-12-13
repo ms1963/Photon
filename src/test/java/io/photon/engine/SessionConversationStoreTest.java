@@ -124,4 +124,46 @@ class SessionConversationStoreTest {
             assertThat(hist.size()).isLessThanOrEqualTo(5); // sliding window limit
         }
     }
+
+    @Test
+    void deletedSession_isNotResurrectedByReads() {
+        store.append("session-del", Message.user("Hello"));
+        assertThat(store.clearSession("session-del")).isTrue();
+
+        assertThat(store.getHistory("session-del")).isEmpty();
+        assertThat(store.listSessions()).noneMatch(s -> s.id().equals("session-del"));
+        assertThat(new SessionConversationStore(tempDir, 5).listSessions()).noneMatch(s -> s.id().equals("session-del"));
+    }
+
+    @Test
+    void deletedSession_isNotResurrectedByInFlightRun() {
+        long runStarted = System.currentTimeMillis() - 1000;
+        store.append("session-run", Message.user("Start a long task"));
+        store.clearSession("session-run");
+
+        boolean written = store.appendAll("session-run", List.of(Message.assistant("late answer")), runStarted);
+        assertThat(written).isFalse();
+        assertThat(store.listSessions()).noneMatch(s -> s.id().equals("session-run"));
+        assertThat(tempDir.resolve("session-run.json")).doesNotExist();
+
+        // A run that starts after the deletion may use the id again
+        assertThat(store.appendAll("session-run", List.of(Message.user("new")), System.currentTimeMillis() + 1)).isTrue();
+        assertThat(store.listSessions()).anyMatch(s -> s.id().equals("session-run"));
+    }
+
+    @Test
+    void sessionWithSpecialCharacters_canBeDeleted() {
+        store.append("telegram:12345", Message.user("hi"));
+        SessionConversationStore reopened = new SessionConversationStore(tempDir, 5);
+        var listed = reopened.listSessions();
+        assertThat(listed).hasSize(1);
+        assertThat(reopened.clearSession(listed.get(0).id())).isTrue();
+        assertThat(reopened.listSessions()).isEmpty();
+    }
+
+    @Test
+    void appendAll_autoTitlesFromFirstUserMessage() {
+        store.appendAll("session-title", List.of(Message.user("Plan my trip to Berlin"), Message.assistant("ok")));
+        assertThat(store.listSessions().get(0).title()).isEqualTo("Plan my trip to Berlin");
+    }
 }

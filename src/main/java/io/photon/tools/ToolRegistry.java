@@ -394,4 +394,96 @@ public class ToolRegistry {
         });
     }
 
+    /**
+     * Registers tools that let the agent read and write its persistent LLM Wiki (long-term knowledge base).
+     * Without these the model has no way to persist knowledge and tends to hallucinate that a page was saved.
+     */
+    public void registerMemoryTools(io.photon.memory.MemorySubsystem memory) {
+        if (memory == null) return;
+
+        registerTool(new AgentTool() {
+            public String name() { return "wiki_write"; }
+            public String description() {
+                return "Save knowledge to Photon's persistent LLM Wiki (long-term memory shown in the Wiki panel). "
+                        + "Use this whenever the user asks to remember, note, save or add something to the wiki, and to record durable facts, "
+                        + "preferences, decisions or learned procedures. mode='append' (default) adds to an existing page, mode='replace' overwrites it.";
+            }
+            public boolean requiresPermission() { return false; }
+            public Map<String, Object> parameterSchema() {
+                return Map.of(
+                        "type", "object",
+                        "properties", Map.of(
+                                "topic", Map.of("type", "string", "description", "Short page title, e.g. 'User Preferences' or 'Project Photon'"),
+                                "content", Map.of("type", "string", "description", "Markdown content to store on the page"),
+                                "mode", Map.of("type", "string", "enum", List.of("append", "replace"), "description", "append (default) or replace")
+                        ),
+                        "required", List.of("topic", "content")
+                );
+            }
+            public ToolExecutionResult execute(Map<String, Object> args) {
+                String topic = args.get("topic") == null ? null : String.valueOf(args.get("topic"));
+                String content = args.get("content") == null ? null : String.valueOf(args.get("content"));
+                String mode = args.get("mode") == null ? "append" : String.valueOf(args.get("mode"));
+                if (topic == null || topic.isBlank()) return new ToolExecutionResult("Error: 'topic' is required.", true, false);
+                if (content == null || content.isBlank()) return new ToolExecutionResult("Error: 'content' is required.", true, false);
+                try {
+                    String slug = "replace".equalsIgnoreCase(mode)
+                            ? memory.updateWikiPage(topic, content)
+                            : memory.appendToWikiPage(topic, content);
+                    return new ToolExecutionResult("Wiki page '" + slug + "' saved (" + ("replace".equalsIgnoreCase(mode) ? "replaced" : "appended") + ").", false, false);
+                } catch (Exception e) {
+                    return new ToolExecutionResult("Failed to write wiki page: " + e.getMessage(), true, false);
+                }
+            }
+        });
+
+        registerTool(new AgentTool() {
+            public String name() { return "wiki_read"; }
+            public String description() { return "Read a page from Photon's persistent LLM Wiki by topic."; }
+            public boolean requiresPermission() { return false; }
+            public Map<String, Object> parameterSchema() {
+                return Map.of(
+                        "type", "object",
+                        "properties", Map.of("topic", Map.of("type", "string", "description", "Page topic or slug")),
+                        "required", List.of("topic")
+                );
+            }
+            public ToolExecutionResult execute(Map<String, Object> args) {
+                String topic = args.get("topic") == null ? "" : String.valueOf(args.get("topic"));
+                return memory.readWikiPage(topic)
+                        .map(c -> new ToolExecutionResult(c, false, false))
+                        .orElseGet(() -> new ToolExecutionResult("No wiki page found for topic: " + topic, true, false));
+            }
+        });
+
+        registerTool(new AgentTool() {
+            public String name() { return "wiki_list"; }
+            public String description() { return "List all pages in Photon's persistent LLM Wiki."; }
+            public boolean requiresPermission() { return false; }
+            public Map<String, Object> parameterSchema() { return Map.of("type", "object", "properties", Map.of()); }
+            public ToolExecutionResult execute(Map<String, Object> args) {
+                var topics = memory.listWikiTopics();
+                return new ToolExecutionResult(topics.isEmpty() ? "The wiki is empty." : "Wiki pages: " + String.join(", ", topics), false, false);
+            }
+        });
+
+        registerTool(new AgentTool() {
+            public String name() { return "memory_search"; }
+            public String description() { return "Semantic search over Photon's long-term memory (wiki pages and past episodes)."; }
+            public boolean requiresPermission() { return false; }
+            public Map<String, Object> parameterSchema() {
+                return Map.of(
+                        "type", "object",
+                        "properties", Map.of("query", Map.of("type", "string", "description", "What to look for")),
+                        "required", List.of("query")
+                );
+            }
+            public ToolExecutionResult execute(Map<String, Object> args) {
+                String query = args.get("query") == null ? "" : String.valueOf(args.get("query"));
+                var hits = memory.searchLongTerm(query, 5);
+                return new ToolExecutionResult(hits.isEmpty() ? "No matching memories." : String.join("\n", hits), false, false);
+            }
+        });
+    }
+
 }

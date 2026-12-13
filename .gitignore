@@ -25,3 +25,6 @@ dependency-reduced-pom.xml
 .project
 .settings/
 out/
+
+# Agent runtime workspace
+workspace/

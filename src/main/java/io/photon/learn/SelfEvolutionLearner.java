@@ -1,7 +1,10 @@
 package io.photon.learn;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.photon.llm.LlmClient;
 import io.photon.llm.LlmClient.*;
+import io.photon.memory.MemorySubsystem;
 import io.photon.skills.SkillEngine;
 import io.photon.skills.SkillEngine.Skill;
 import io.photon.tools.ToolRegistry;
@@ -17,6 +20,8 @@ public class SelfEvolutionLearner {
     private final ToolRegistry toolRegistry;
     private final SkillEngine skillEngine;
     private final Path skillsDirectory;
+    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private volatile MemorySubsystem memory;
 
     public SelfEvolutionLearner(LlmClient llm, String model, ToolRegistry toolRegistry, SkillEngine skillEngine, Path skillsDirectory) {
         this.llm = llm;
@@ -30,12 +35,20 @@ public class SelfEvolutionLearner {
         this(llm, model, toolRegistry, skillEngine, null);
     }
 
+    /** Enables automatic capture of durable knowledge into the LLM Wiki after each interaction. */
+    public void setMemory(MemorySubsystem memory) {
+        this.memory = memory;
+    }
+
     public void reflectAndSynthesize(String userQuery, String finalResolution, String fullTrace) {
         Thread.ofVirtual().start(() -> {
             try {
                 String metaPrompt = """
-                        Analyze this agent interaction. Did the agent formulate a novel, reusable pattern or workflow
-                        that should become a persistent skill or tool?
+                        Analyze this agent interaction.
+                        1. Did the agent formulate a novel, reusable pattern or workflow that should become a persistent skill or tool?
+                        2. Did the interaction reveal durable knowledge worth keeping in the long-term LLM Wiki
+                           (facts about the user, their preferences, projects, decisions, or verified results)?
+                           Ignore small talk, transient questions and anything already saved via wiki_write.
                         
                         User Request: %s
                         Final Outcome: %s
@@ -46,7 +59,10 @@ public class SelfEvolutionLearner {
                           "worthLearning": true/false,
                           "skillName": "kebab-case-name",
                           "description": "...",
-                          "systemPrompt": "..."
+                          "systemPrompt": "...",
+                          "wikiWorthy": true/false,
+                          "wikiTopic": "Short Page Title",
+                          "wikiContent": "concise markdown bullet points"
                         }
                         """.formatted(userQuery, finalResolution, fullTrace);
 
@@ -59,6 +75,7 @@ public class SelfEvolutionLearner {
                 ));
 
                 String text = resp.content();
+                captureWikiKnowledge(text, fullTrace);
                 if (text != null && (text.contains("\"worthLearning\": true") || text.contains("\"worthLearning\":true"))) {
                     String skillId = "learned-" + System.currentTimeMillis();
                     Skill learnedSkill = new Skill(
@@ -89,5 +106,26 @@ public class SelfEvolutionLearner {
                 System.err.println("Reflection failed: " + e.getMessage());
             }
         });
+    }
+
+    /** Parses the reflection JSON and appends durable knowledge to the wiki (if memory is configured). */
+    void captureWikiKnowledge(String reflectionText, String fullTrace) {
+        MemorySubsystem mem = this.memory;
+        if (mem == null || reflectionText == null) return;
+        if (fullTrace != null && fullTrace.contains("wiki_write")) return; // agent already saved explicitly
+        try {
+            int start = reflectionText.indexOf('{');
+            int end = reflectionText.lastIndexOf('}');
+            if (start < 0 || end <= start) return;
+            JsonNode node = MAPPER.readTree(reflectionText.substring(start, end + 1));
+            if (!node.path("wikiWorthy").asBoolean(false)) return;
+            String topic = node.path("wikiTopic").asText("").trim();
+            String content = node.path("wikiContent").asText("").trim();
+            if (topic.isEmpty() || content.isEmpty()) return;
+            String slug = mem.appendToWikiPage(topic, content);
+            System.out.println("📚 [Photon Wiki] Captured knowledge into wiki page: " + slug);
+        } catch (Exception e) {
+            System.err.println("Wiki knowledge capture skipped: " + e.getMessage());
+        }
     }
 }
