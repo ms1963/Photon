@@ -1,5 +1,7 @@
 # ⚡ Photon Agent Platform (v2.5 Enterprise)
 
+[![CI](https://github.com/ms1963/Photon/actions/workflows/ci.yml/badge.svg)](https://github.com/ms1963/Photon/actions/workflows/ci.yml)
+
 > 📘 **New here? Start with [SETUP.md](SETUP.md)**: JDK 21 setup, building with Maven or IntelliJ IDEA, and configuring an LLM (Ollama / OpenRouter).
 
 > **Autonomous Agentic AI Platform** built on **Modern Java (JDK 21 with Preview Features)**, **Virtual Threads (Project Loom)**, and a resilient, sandboxed **ReACT (Reason + Act)** architecture with **Multimodal Document Attachments**, **Voice I/O (STT/TTS)**, and **Multi-Session Concurrency**.

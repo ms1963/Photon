@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build & test (JDK 21)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Compile, test and package
+        run: mvn -B -ntp clean verify
+
+      - name: Test summary
+        if: always()
+        run: |
+          {
+            echo "### Test results"
+            echo
+            if ls target/surefire-reports/*.txt >/dev/null 2>&1; then
+              echo '```'
+              grep -h "Tests run:" target/surefire-reports/*.txt
+              echo '```'
+            else
+              echo "No surefire reports found (compilation probably failed)."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: surefire-reports
+          path: target/surefire-reports/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload fat JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: photon-agent-jar
+          path: |
+            target/photon-agent-*.jar
+            !target/original-*.jar
+          retention-days: 14
