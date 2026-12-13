@@ -247,7 +247,9 @@
       font-size: 14px;
       color: var(--text-dim);
       border-radius: 4px;
-      padding: 0 2px;
+      padding: 0 5px;
+      cursor: pointer;
+      white-space: nowrap;
     }
     .session-tab .session-del:hover {
       color: var(--accent-red);
@@ -1078,7 +1080,7 @@
             delBtn.innerHTML = '&times;';
             delBtn.title = 'Delete Session';
             delBtn.style.color = '';
-          }, 3000);
+          }, 6000);
         };
         tab.appendChild(delBtn);
 
