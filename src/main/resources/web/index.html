@@ -702,6 +702,18 @@
       color: var(--text-main);
     }
 
+    .task-output-scroll {
+      max-height: 240px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      overflow-wrap: anywhere;
+      scrollbar-width: thin;
+      padding-right: 4px;
+    }
+    .task-output-scroll::-webkit-scrollbar { width: 8px; }
+    .task-output-scroll::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.18); border-radius: 4px; }
+
     .drawer-content {
       flex: 1;
       overflow-y: auto;
@@ -1902,6 +1914,7 @@
         const tasks = data.tasks || [];
         if (tasks.length === 0) {
           listEl.innerHTML = '<p style="color:var(--text-muted); font-size:13px;">No delegated tasks currently active.</p>';
+          delete listEl.dataset.renderedHtml;
           return;
         }
         let html = '';
@@ -1937,7 +1950,7 @@
                   <span style="font-weight:600; color:var(--text-muted); font-size:11px;">📋 LATEST OUTPUT:</span>
                   <span style="font-size:10px; color:var(--text-muted);">${t.lastRunTime ? new Date(t.lastRunTime).toLocaleTimeString() : ''}</span>
                 </div>
-                <div style="color:var(--text-main); white-space:pre-wrap; max-height:160px; overflow-y:auto; line-height:1.4; font-family:monospace; font-size:11.5px;">${escapeHtml(t.lastOutput)}</div>
+                <div class="task-output-scroll" data-scroll-key="out-${escapeHtml(t.id)}" style="color:var(--text-main); line-height:1.4; font-family:monospace; font-size:11.5px;">${escapeHtml(t.lastOutput)}</div>
               </div>
             `;
           }
@@ -1946,7 +1959,7 @@
           if (t.lastError) {
             errorHtml = `
               <div style="margin-top:8px; background:rgba(239, 68, 68, 0.1); border:1px solid rgba(239, 68, 68, 0.3); border-radius:6px; padding:8px 10px; font-size:11.5px; color:#fca5a5;">
-                ⚠️ <strong>Error:</strong> ${escapeHtml(t.lastError)}
+                <div class="task-output-scroll" data-scroll-key="err-${escapeHtml(t.id)}">⚠️ <strong>Error:</strong> ${escapeHtml(t.lastError)}</div>
               </div>
             `;
           }
@@ -1974,8 +1987,24 @@
             </div>
           `;
         });
+        // Auto-refresh runs every 5s: skip the DOM rebuild when nothing changed, and otherwise
+        // keep the scroll position of each output box (per task id) and of the drawer itself.
+        if (listEl.dataset.renderedHtml === html) return;
+        const contentEl = document.getElementById('tasks-content');
+        const outerScroll = contentEl ? contentEl.scrollTop : 0;
+        const savedScroll = {};
+        listEl.querySelectorAll('.task-output-scroll[data-scroll-key]').forEach(el => {
+          savedScroll[el.dataset.scrollKey] = el.scrollTop;
+        });
         listEl.innerHTML = html;
+        listEl.dataset.renderedHtml = html;
+        listEl.querySelectorAll('.task-output-scroll[data-scroll-key]').forEach(el => {
+          const top = savedScroll[el.dataset.scrollKey];
+          if (top) el.scrollTop = top;
+        });
+        if (contentEl) contentEl.scrollTop = outerScroll;
       } catch (e) {
+        delete listEl.dataset.renderedHtml;
         listEl.innerHTML = `<p style="color:var(--accent-red); font-size:13px;">Error loading tasks: ${escapeHtml(e.message)}</p>`;
       }
     }
